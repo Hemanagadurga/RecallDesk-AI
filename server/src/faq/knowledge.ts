@@ -22,3 +22,26 @@ export function searchFaq(query: string) {
     .slice(0, 10)
     .map(({ entry }) => entry);
 }
+
+const groundingAliases: Record<string, string[]> = {
+  "order-details": ["order reference", "seller name", "order date", "ఆర్డర్", "ऑर्डर"],
+  "tracking-link": ["tracking link", "track", "carrier", "dispatch", "ట్రాకింగ్", "ట్రాక్", "ट्रैकिंग", "ट्रैक"],
+  "tracking-stale": ["tracking not updated", "stale tracking", "latest status", "delayed", "delivery update", "డెలివరీ", "डिलीवरी"],
+  "assistant-limits": ["refund", "payment", "contact seller", "investigation", "రిఫండ్", "रिफंड"],
+};
+const groundingStopWords = new Set(["a", "an", "and", "are", "at", "be", "by", "can", "do", "does", "for", "from", "get", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "please", "should", "the", "to", "was", "what", "where", "with", "you", "your"]);
+
+export function getGroundingFaqs(query: string, knowledge: FaqEntry[] = faqKnowledge) {
+  const terms = (query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((term) => !groundingStopWords.has(term));
+  if (terms.length === 0) return [];
+  return knowledge
+    .map((entry) => {
+      const text = `${entry.question} ${entry.answer} ${(groundingAliases[entry.id] ?? []).join(" ")}`.toLocaleLowerCase();
+      const score = terms.reduce((total, term) => total + (text.includes(term) ? 1 : 0), 0);
+      return { entry, score };
+    })
+    .filter(({ score }) => score > 0)
+    .sort((left, right) => right.score - left.score)
+    .slice(0, 3)
+    .map(({ entry }) => entry);
+}

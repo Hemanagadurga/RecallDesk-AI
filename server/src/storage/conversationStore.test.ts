@@ -39,6 +39,39 @@ test("conversations survive reopening the SQLite database and stay customer-scop
   }
 });
 
+test("deleting one conversation removes only its messages and never another customer's history", () => {
+  const store = createConversationStore(":memory:");
+  const aliceFirst = store.appendExchange("alice", undefined, "Alice first issue", "Alice first answer");
+  const aliceSecond = store.appendExchange("alice", undefined, "Alice second issue", "Alice second answer");
+  store.appendExchange("jordan", undefined, "Jordan private issue", "Jordan private answer");
+
+  assert.equal(store.deleteConversation("jordan", aliceFirst.conversationId), false);
+  assert.equal(store.ownsConversation("alice", aliceFirst.conversationId), true);
+  assert.equal(store.deleteConversation("alice", aliceFirst.conversationId), true);
+  assert.equal(store.ownsConversation("alice", aliceFirst.conversationId), false);
+  assert.equal(store.listConversations("alice").length, 1);
+  assert.equal(store.listConversations("alice")[0].id, aliceSecond.conversationId);
+  const jordan = store.listConversations("jordan");
+  assert.equal(jordan.length, 1);
+  assert.equal(jordan[0].messages[0].content, "Jordan private issue");
+  store.close();
+});
+
+test("clearing a conversation keeps it selected, removes its messages, and preserves other conversations", () => {
+  const store = createConversationStore(":memory:");
+  const first = store.appendExchange("alice", undefined, "Issue to clear", "Answer to clear");
+  const edited = store.appendExchange("alice", first.conversationId, "Edited prompt", "Edited answer", first.userMessageId);
+  const other = store.appendExchange("alice", undefined, "Keep this issue", "Keep this answer");
+
+  assert.equal(store.clearConversation("jordan", first.conversationId), false);
+  assert.equal(store.clearConversation("alice", first.conversationId), true);
+  assert.equal(store.ownsConversation("alice", first.conversationId), true);
+  assert.deepEqual(store.listConversations("alice").find((item) => item.id === first.conversationId)?.messages, []);
+  assert.equal(store.listConversations("alice").find((item) => item.id === other.conversationId)?.messages.length, 2);
+  assert.equal(store.getAssistantMessage("alice", first.conversationId, edited.assistantMessageId), null);
+  store.close();
+});
+
 test("hashed sessions survive reopening and expired sessions can be cleaned", () => {
   const directory = mkdtempSync(join(tmpdir(), "recalldesk-session-"));
   const path = join(directory, "sessions.sqlite");

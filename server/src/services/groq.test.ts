@@ -21,6 +21,99 @@ test("Groq receives recalled historical context and returns generated text", asy
   assert.match(JSON.stringify(request), /Replacement failed last time/);
 });
 
+test("Groq continuity prompt asks for confirmation, excludes failed steps, and handles explicit resolution", async () => {
+  let prompt = "";
+  const client = {
+    chat: { completions: { async create(request: { messages: Array<{ content: string }> }) {
+      prompt = request.messages.map((message) => message.content).join("\n");
+      return { choices: [{ message: { content: "Is that issue still unresolved?" } }] };
+    } } },
+  } as unknown as Groq;
+  const issues = [{
+    issueId: "abcd1234",
+    summary: "Delayed order",
+    status: "unresolved" as const,
+    troubleshooting: ["Waited 24 hours"],
+    failedSuggestions: ["Refund already failed"],
+    customerDetails: ["Order placed last week"],
+    lastOutcome: "Unresolved",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  }];
+  await generateSupportDraft("My order is delayed again", [], "English", client, issues);
+  assert.match(prompt, /naturally ask whether it is still unresolved/i);
+  assert.match(prompt, /Do not link an unrelated new issue/i);
+  assert.match(prompt, /Refund already failed/);
+  assert.match(prompt, /Ambiguous replies must not change any issue status/i);
+});
+
+test("support prompt grounds answers in verified FAQ titles and forbids operational invention", async () => {
+  let prompt = "";
+  const client = {
+    chat: { completions: { async create(request: { messages: Array<{ content: string }> }) {
+      prompt = request.messages.map((message) => message.content).join("\n");
+      return { choices: [{ message: { content: "I cannot issue a refund." } }] };
+    } } },
+  } as unknown as Groq;
+  const knowledge = [{ id: "assistant-limits", question: "Can RecallDesk issue a refund or contact a seller?", answer: "No. This demo cannot issue refunds or contact sellers." }];
+  await generateSupportDraft("Can you issue my refund?", [{ type: "experience", text: "Customer says the order was delayed." }], "English", client, [], knowledge);
+  assert.match(prompt, /Verified FAQ entries/);
+  assert.match(prompt, /Can RecallDesk issue a refund or contact a seller\?/);
+  assert.match(prompt, /only approved source for general support facts/);
+  assert.match(prompt, /Customer-provided details \(claims, not verification\)/);
+  assert.match(prompt, /never proof of order status, refunds, payments, delivery updates/);
+  assert.match(prompt, /Label practical next steps as suggestions/);
+  assert.match(prompt, /Never invent operational status, refund completion/);
+  assert.match(prompt, /use its exact FAQ title/);
+});
+
+test("support prompt requires uncertainty when no relevant knowledge is available", async () => {
+  let prompt = "";
+  const client = {
+    chat: { completions: { async create(request: { messages: Array<{ content: string }> }) {
+      prompt = request.messages.map((message) => message.content).join("\n");
+      return { choices: [{ message: { content: "I do not have verified information about that." } }] };
+    } } },
+  } as unknown as Groq;
+  await generateSupportDraft("Do you offer installation service?", [], "English", client);
+  assert.match(prompt, /No verified FAQ entry matched this request/);
+  assert.match(prompt, /absent, conflicting, or insufficient/);
+  assert.match(prompt, /appropriate seller, carrier, or support team/);
+});
+
+test("support prompt surfaces conflicting knowledge instead of selecting a side", async () => {
+  let prompt = "";
+  const client = {
+    chat: { completions: { async create(request: { messages: Array<{ content: string }> }) {
+      prompt = request.messages.map((message) => message.content).join("\n");
+      return { choices: [{ message: { content: "The available guidance conflicts." } }] };
+    } } },
+  } as unknown as Groq;
+  const conflicting = [
+    { id: "policy-a", question: "Refund window", answer: "Refunds are always approved." },
+    { id: "policy-b", question: "Refund exception", answer: "Refunds are never approved." },
+  ];
+  await generateSupportDraft("What is the refund policy?", [], "English", client, [], conflicting);
+  assert.match(prompt, /Refund window/);
+  assert.match(prompt, /Refund exception/);
+  assert.match(prompt, /conflicting, or insufficient/);
+});
+
+test("guest prompt uses FAQ grounding without recalled customer memory", async () => {
+  let prompt = "";
+  const client = {
+    chat: { completions: { async create(request: { messages: Array<{ content: string }> }) {
+      prompt = request.messages.map((message) => message.content).join("\n");
+      return { choices: [{ message: { content: "I cannot issue a refund." } }] };
+    } } },
+  } as unknown as Groq;
+  const knowledge = [{ id: "assistant-limits", question: "Can RecallDesk issue a refund or contact a seller?", answer: "No. This demo cannot issue refunds or contact sellers." }];
+  await generateGuestDraft("Can you refund me?", "English", client, knowledge);
+  assert.match(prompt, /Verified FAQ entries/);
+  assert.match(prompt, /no customer account, history/);
+  assert.doesNotMatch(prompt, /recalled customer history/i);
+  assert.match(prompt, /Never invent operational status, refund completion/);
+});
+
 test("empty Groq completion is rejected as an integration failure", async () => {
   const client = {
     chat: { completions: { async create() { return { choices: [{ message: { content: null } }] }; } } },

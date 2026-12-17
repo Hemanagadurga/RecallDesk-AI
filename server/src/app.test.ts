@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { createApp } from "./app.js";
 import { createConversationStore } from "./storage/conversationStore.js";
 import { createDemoPasswordHash } from "./services/demoAuth.js";
+import { formatIssueRecord } from "./services/issueMemory.js";
 
 const testAuth = {
   passwordHashes: {
@@ -89,13 +90,15 @@ test("health, customer list, and successful chat return real workflow status", a
       body: JSON.stringify({ customerId: "alice", message: "My order is delayed", outcome: "solution_failed" }),
     });
     assert.equal(response.status, 200);
-    const result = await response.json() as { answer: string; conversationId: string; userMessageId: number; assistantMessageId: number; memories: Array<{ text: string }>; retention: { saved: boolean } };
+    const result = await response.json() as { answer: string; conversationId: string; userMessageId: number; assistantMessageId: number; memories: Array<{ text: string }>; retention: { saved: boolean }; recall: { available: boolean; count: number }; continuity: { available: boolean; count: number } };
     assert.match(result.conversationId, /^[0-9a-f-]{36}$/);
     assert.ok(Number.isInteger(result.userMessageId));
     assert.ok(Number.isInteger(result.assistantMessageId));
     assert.match(result.answer, /avoid repeating/);
     assert.equal(result.memories[0].text, "The express shipping refund already failed.");
     assert.deepEqual(result.retention, { saved: true });
+    assert.deepEqual(result.recall, { available: true, count: 1 });
+    assert.deepEqual(result.continuity, { available: false, count: 0 });
     assert.equal(retainCount, 1);
     const saved = await apiFetch(`${base}/api/customers/alice/conversations`).then((item) => item.json()) as { conversations: Array<{ id: string; messages: Array<{ id: number; role: string; content: string }> }> };
     assert.equal(saved.conversations[0].id, result.conversationId);
@@ -399,18 +402,28 @@ test("guest chat calls only the guest generator and never recall, retain, or per
   let recalled = false;
   let retained = false;
   let guestLanguage = "";
+  let seenKnowledge: string[] = [];
   const store = createConversationStore(":memory:");
   const app = createTestApp({
     async recall() { recalled = true; return []; },
     async generate() { throw new Error("authenticated generation must not run"); },
-    async generateGuest(_message, language) { guestLanguage = language; return "General answer without account access."; },
+    async generateGuest(_message, language, knowledge) {
+      guestLanguage = language;
+      seenKnowledge = (knowledge ?? []).map((entry) => entry.question);
+      return "General answer without account access.";
+    },
     async retain() { retained = true; },
     store,
   });
   await withServer(app, async (base) => {
     const response = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "How can I find tracking?", language: "Telugu" }) });
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { answer: "General answer without account access.", guest: true });
+    const result = await response.json() as { answer: string; guest: boolean; knowledgeSources: string[] };
+    assert.equal(result.answer, "General answer without account access.");
+    assert.equal(result.guest, true);
+    assert.ok(result.knowledgeSources.includes("Where can I find order tracking information?"));
+    assert.ok(result.knowledgeSources.every((title) => title.length > 0));
+    assert.deepEqual(seenKnowledge, result.knowledgeSources);
     assert.equal(guestLanguage, "Telugu");
     assert.equal(recalled, false);
     assert.equal(retained, false);
@@ -477,6 +490,267 @@ test("guest handoff summary uses only submitted guest messages and never touches
     const empty = await apiFetch(`${base}/api/guest/handoff-summary`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [] }) });
     assert.equal(empty.status, 400);
     assert.equal(summaryCalls, 1);
+  }, null);
+});
+
+function continuityIssue(summary: string, overrides: Record<string, unknown> = {}) {
+  return formatIssueRecord("alice", {
+    summary,
+    status: "unresolved",
+    troubleshooting: [],
+    failedSuggestions: [],
+    customerDetails: [],
+    lastOutcome: "Reported by customer.",
+    ...overrides,
+  }).record;
+}
+
+test("returning customer's related issue is matched and passed to generation", async () => {
+  let seenIssues: string[] = [];
+  let seenKnowledge: string[] = [];
+  const app = createTestApp({
+    ...workingDependencies(),
+    async recallIssues(customerId) {
+      assert.equal(customerId, "alice");
+      return [continuityIssue("Delayed order", { failedSuggestions: ["Refund already failed"] })];
+    },
+    async generate(_message, _memories, _language, issues, knowledge) {
+      seenIssues = (issues ?? []).map((issue) => issue.summary);
+      seenKnowledge = (knowledge ?? []).map((entry) => entry.question);
+      return "Is the delayed order still unresolved?";
+    },
+    async retain() {},
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "My order is still delayed" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { continuityIssues: Array<{ summary: string }>; knowledgeSources: string[]; continuity: { available: boolean; count: number } };
+    assert.deepEqual(result.continuity, { available: true, count: 1 });
+    assert.deepEqual(seenIssues, ["Delayed order"]);
+    assert.equal(result.continuityIssues[0].summary, "Delayed order");
+    assert.ok(seenKnowledge.includes("What should I do if tracking has not updated?"));
+    assert.deepEqual(result.knowledgeSources, seenKnowledge);
+  });
+});
+
+test("issue recall failure reports continuity unavailable without claiming success", async () => {
+  const app = createTestApp({
+    ...workingDependencies(),
+    async recallIssues() { throw new Error("Issue memory offline"); },
+    async generate() { return "I can help with the details you provide."; },
+    async retain() {},
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "My order is delayed" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { continuity: { available: boolean; count: number }; continuityIssues?: unknown };
+    assert.deepEqual(result.continuity, { available: false, count: 0 });
+    assert.equal(result.continuityIssues, undefined);
+  });
+});
+
+test("authenticated chat omits knowledge sources when no FAQ matches", async () => {
+  let seenKnowledge: string[] | undefined;
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(_message, _memories, _language, _issues, knowledge) {
+      seenKnowledge = (knowledge ?? []).map((entry) => entry.question);
+      return "I do not have verified information about that.";
+    },
+    async retain() {},
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "What is the capital of France?" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { knowledgeSources?: string[] };
+    assert.deepEqual(seenKnowledge, []);
+    assert.equal(result.knowledgeSources, undefined);
+  });
+});
+
+test("authenticated unsupported refund claims use the actual FAQ limit entry", async () => {
+  let seenKnowledge: string[] = [];
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(_message, _memories, _language, _issues, knowledge) {
+      seenKnowledge = (knowledge ?? []).map((entry) => entry.question);
+      return "I cannot confirm that a refund was issued.";
+    },
+    async retain() {},
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "Has my refund been issued?" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { knowledgeSources: string[] };
+    const limitTitle = "Can RecallDesk issue a refund or contact a seller?";
+    assert.ok(seenKnowledge.includes(limitTitle));
+    assert.deepEqual(result.knowledgeSources, seenKnowledge);
+  });
+});
+
+test("unrelated new issue does not trigger old-issue continuity", async () => {
+  let generateCalls = 0;
+  let retainedIssue = false;
+  const app = createTestApp({
+    async recall() { return []; },
+    async recallIssues() { return [continuityIssue("Delayed order")]; },
+    async generate(_message, _memories, _language, issues) {
+      generateCalls++;
+      assert.deepEqual(issues ?? [], []);
+      return "What details can you share about the password reset?";
+    },
+    async retain() {},
+    async retainIssueUpdate() { retainedIssue = true; throw new Error("must not update unrelated issue"); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "I need a password reset" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { continuityIssues?: unknown };
+    assert.equal(result.continuityIssues, undefined);
+    assert.equal(generateCalls, 1);
+    assert.equal(retainedIssue, false);
+  });
+});
+
+test("new issue reports create a structured memory for later continuity", async () => {
+  const updates: Array<{ summary: string; status: string }> = [];
+  const app = createTestApp({
+    async recall() { return []; },
+    async recallIssues() { return []; },
+    async generate() { return "What have you tried so far?"; },
+    async retain() {},
+    async retainIssueUpdate(_customerId, input) { updates.push({ summary: input.summary, status: input.status }); return continuityIssue(input.summary); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "My order is delayed and has not arrived" }) });
+    assert.equal(response.status, 200);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].status, "unresolved");
+  });
+});
+
+test("routine follow-ups do not write additional structured issue memories", async () => {
+  let issueWrites = 0;
+  let rawRetentions = 0;
+  const app = createTestApp({
+    async recall() { return []; },
+    async recallIssues() { return [continuityIssue("Delayed order")]; },
+    async generate() { return "What tracking details did the seller provide?"; },
+    async retain() { rawRetentions++; },
+    async retainIssueUpdate() { issueWrites++; throw new Error("only meaningful updates should write issue records"); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "Can you tell me what to ask the seller?" }) });
+    assert.equal(response.status, 200);
+    assert.equal(issueWrites, 0);
+    assert.equal(rawRetentions, 1);
+  });
+});
+
+test("explicit resolution updates only the matched issue and ambiguous replies do not", async () => {
+  const updates: Array<{ summary: string; status: string }> = [];
+  const issues = [continuityIssue("Delayed order"), continuityIssue("Printer will not print")];
+  const app = createTestApp({
+    async recall() { return []; },
+    async recallIssues() { return issues; },
+    async generate() { return "Acknowledged."; },
+    async retain() {},
+    async retainIssueUpdate(_customerId, input) { updates.push({ summary: input.summary, status: input.status }); return continuityIssue(input.summary, { status: input.status }); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const ambiguous = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "The delayed order issue is maybe fixed" }) });
+    assert.equal(ambiguous.status, 200);
+    assert.deepEqual(updates, []);
+
+    const explicit = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "The delayed order issue is resolved" }) });
+    assert.equal(explicit.status, 200);
+    assert.deepEqual(updates, [{ summary: "Delayed order", status: "resolved" }]);
+    const result = await explicit.json() as { issueRetention: { saved: boolean; updatedIssues: number } };
+    assert.deepEqual(result.issueRetention, { saved: true, updatedIssues: 1 });
+  });
+});
+
+test("continued unresolved issue records failed suggestions without changing another issue", async () => {
+  const updates: Array<{ summary: string; failedSuggestions: string[] }> = [];
+  const issues = [continuityIssue("Delayed order"), continuityIssue("Printer will not print")];
+  const app = createTestApp({
+    async recall() { return []; },
+    async recallIssues() { return issues; },
+    async generate() { return "The refund did not work, so try asking the seller for delivery details."; },
+    async retain() {},
+    async retainIssueUpdate(_customerId, input) { updates.push({ summary: input.summary, failedSuggestions: input.failedSuggestions }); return continuityIssue(input.summary); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "The delayed order is still unresolved after the refund failed" }) });
+    assert.equal(response.status, 200);
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].summary, "Delayed order");
+    assert.ok(updates[0].failedSuggestions.some((item) => /refund/i.test(item)));
+  });
+});
+
+test("authenticated customer deletes only their own conversation without touching Hindsight memory", async () => {
+  const store = createConversationStore(":memory:");
+  const alice = store.appendExchange("alice", undefined, "Alice issue", "Alice answer");
+  const jordan = store.appendExchange("jordan", undefined, "Jordan private issue", "Jordan private answer");
+  let memoryCalls = 0;
+  const app = createTestApp({
+    ...workingDependencies(), store,
+    async recall() { memoryCalls++; return []; },
+    async retain() { memoryCalls++; },
+  });
+  await withServer(app, async (base) => {
+    const forged = await apiFetch(`${base}/api/customers/jordan/conversations/${alice.conversationId}`, { method: "DELETE" });
+    assert.equal(forged.status, 403);
+    const otherCustomer = await apiFetch(`${base}/api/customers/alice/conversations/${jordan.conversationId}`, { method: "DELETE" });
+    assert.equal(otherCustomer.status, 404);
+    assert.equal(store.listConversations("alice").length, 1);
+    assert.equal(store.listConversations("jordan").length, 1);
+
+    const deleted = await apiFetch(`${base}/api/customers/alice/conversations/${alice.conversationId}`, { method: "DELETE" });
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { deleted: true, conversationId: alice.conversationId });
+    assert.deepEqual(store.listConversations("alice"), []);
+    assert.equal(store.listConversations("jordan")[0].messages[0].content, "Jordan private issue");
+    assert.equal(memoryCalls, 0);
+  });
+});
+
+test("clearing the current conversation keeps it selected, removes only its messages, and leaves Hindsight untouched", async () => {
+  const store = createConversationStore(":memory:");
+  const first = store.appendExchange("alice", undefined, "Old issue", "Old answer");
+  const other = store.appendExchange("alice", undefined, "Keep this issue", "Keep this answer");
+  const jordan = store.appendExchange("jordan", undefined, "Jordan private issue", "Jordan private answer");
+  let memoryCalls = 0;
+  const app = createTestApp({
+    ...workingDependencies(), store,
+    async recall() { memoryCalls++; return []; },
+    async retain() { memoryCalls++; },
+  });
+  await withServer(app, async (base) => {
+    const unauthorized = await globalThis.fetch(`${base}/api/conversations/${first.conversationId}/clear`, { method: "POST", headers: { origin: testOrigin } });
+    assert.equal(unauthorized.status, 401);
+    const crossCustomer = await apiFetch(`${base}/api/conversations/${jordan.conversationId}/clear`, { method: "POST" });
+    assert.equal(crossCustomer.status, 404);
+
+    const cleared = await apiFetch(`${base}/api/conversations/${first.conversationId}/clear`, { method: "POST" });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(await cleared.json(), { cleared: true, conversationId: first.conversationId });
+    assert.equal(store.ownsConversation("alice", first.conversationId), true);
+    assert.deepEqual(store.listConversations("alice").find((item) => item.id === first.conversationId)?.messages, []);
+    assert.equal(store.listConversations("alice").find((item) => item.id === other.conversationId)?.messages.length, 2);
+    assert.equal(store.listConversations("jordan")[0].messages[0].content, "Jordan private issue");
+    assert.equal(memoryCalls, 0);
+  });
+  await withServer(app, async (base) => {
+    assert.equal((await globalThis.fetch(`${base}/api/conversations/${first.conversationId}/clear`, { method: "POST", headers: { origin: testOrigin } })).status, 401);
   }, null);
 });
 

@@ -2,8 +2,9 @@ import express, { type NextFunction, type Request, type Response } from "express
 import { z } from "zod";
 import { demoCustomers, getDemoCustomer, type DemoCustomerId } from "./customers/demoCustomers.js";
 import { customerMemory } from "./services/hindsight.js";
-import { generateGuestDraft, generateHandoffSummary, generateSupportDraft, transcribeCustomerAudio, UncertainTranscriptionLanguageError, type HandoffMessage, type ResponseLanguage } from "./services/groq.js";
-import { searchFaq } from "./faq/knowledge.js";
+import { detectIssueConfirmation, findRelevantIssues, looksLikeNewIssue, privacySafeContinuity, type IssueMemoryRecord } from "./services/issueMemory.js";
+import { generateGuestDraft, generateHandoffSummary, generateSupportDraft, transcribeCustomerAudio, UncertainTranscriptionLanguageError, type CustomerImage, type HandoffMessage, type ResponseLanguage } from "./services/groq.js";
+import { getGroundingFaqs, searchFaq, type FaqEntry } from "./faq/knowledge.js";
 import { createConversationStore, type ConversationStore, ConversationNotFoundError } from "./storage/conversationStore.js";
 import { env } from "./config/env.js";
 import { sanitizeSensitiveText } from "./services/sensitiveText.js";
@@ -12,8 +13,10 @@ import { createSessionToken, hashSessionToken, verifyDemoPassword } from "./serv
 type ChatDependencies = {
   recall: (customerId: string, query: string) => Promise<Array<{ text: string; type: string }>>;
   retain: (customerId: string, content: string) => Promise<unknown>;
-  generate: (message: string, memories: Array<{ text: string; type: string }>, language: ResponseLanguage) => Promise<string>;
-  generateGuest?: (message: string, language: ResponseLanguage) => Promise<string>;
+  recallIssues?: (customerId: string, query: string) => Promise<IssueMemoryRecord[]>;
+  retainIssueUpdate?: (customerId: string, input: Omit<IssueMemoryRecord, "issueId" | "updatedAt">) => Promise<IssueMemoryRecord>;
+  generate: (message: string, memories: Array<{ text: string; type: string }>, language: ResponseLanguage, relevantIssues?: IssueMemoryRecord[], verifiedKnowledge?: FaqEntry[], image?: CustomerImage) => Promise<string>;
+  generateGuest?: (message: string, language: ResponseLanguage, verifiedKnowledge?: FaqEntry[], image?: CustomerImage) => Promise<string>;
   summarizeHandoff?: (messages: HandoffMessage[]) => Promise<string>;
   store: ConversationStore;
   auth?: {
@@ -25,6 +28,42 @@ type ChatDependencies = {
 
 type AuthenticatedRequest = Request & { authenticatedCustomerId?: DemoCustomerId };
 
+const imageMediaTypes = ["image/jpeg", "image/png", "image/webp"] as const;
+const maxImageBytes = 3 * 1024 * 1024;
+const imageSchema = z.object({
+  dataUrl: z.string().min(1).max(Math.ceil(maxImageBytes * 4 / 3) + 128),
+  mediaType: z.enum(imageMediaTypes),
+}).strict().superRefine((image, context) => {
+  const match = /^data:([^;,]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(image.dataUrl);
+  if (!match) {
+    context.addIssue({ code: "custom", message: "Use a complete base64 image attachment." });
+    return;
+  }
+  if (match[1] !== image.mediaType) {
+    context.addIssue({ code: "custom", message: "The declared image format does not match the attachment." });
+    return;
+  }
+  const encoded = match[2];
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  const bytes = Math.floor(encoded.length * 3 / 4) - padding;
+  if (!bytes || encoded.length % 4 !== 0) {
+    context.addIssue({ code: "custom", message: "The image attachment is invalid." });
+    return;
+  }
+  if (bytes > maxImageBytes) context.addIssue({ code: "custom", message: "Image must be under 3 MB." });
+}).transform((image): CustomerImage => ({ dataUrl: image.dataUrl, mediaType: image.mediaType }));
+
+function imageSignature(image: CustomerImage) {
+  return Buffer.from(image.dataUrl.slice(image.dataUrl.indexOf(",") + 1), "base64");
+}
+
+function hasExpectedImageSignature(image: CustomerImage) {
+  const bytes = imageSignature(image);
+  if (image.mediaType === "image/jpeg") return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  if (image.mediaType === "image/png") return bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  return bytes.length >= 12 && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP";
+}
+
 const bodySchema = z.object({
   customerId: z.string().trim().min(1).optional(),
   message: z.string().trim().min(1).max(4000),
@@ -33,8 +72,9 @@ const bodySchema = z.object({
   // Kept for older callers; Groq determines reply language from the latest message.
   language: z.enum(["English", "Telugu", "Hindi"]).optional(),
   editOfMessageId: z.number().int().positive().optional(),
+  image: imageSchema.optional(),
 });
-const guestChatSchema = z.object({ message: z.string().trim().min(1).max(4000), language: z.enum(["English", "Telugu", "Hindi"]).optional() }).strict();
+const guestChatSchema = z.object({ message: z.string().trim().min(1).max(4000), language: z.enum(["English", "Telugu", "Hindi"]).optional(), image: imageSchema.optional() }).strict();
 const handoffConversationSchema = z.object({ conversationId: z.string().uuid() }).strict();
 const guestHandoffSchema = z.object({
   messages: z.array(z.object({ role: z.enum(["user", "assistant"]), content: z.string().trim().min(1).max(4000) }).strict()).max(40).superRefine((messages, context) => {
@@ -84,8 +124,10 @@ function hasExpectedAudioSignature(audio: Buffer, contentType: string) {
 export function createApp(dependencies: ChatDependencies = {
   recall: (customerId, query) => customerMemory.recall(customerId, query),
   retain: (customerId, content) => customerMemory.retain(customerId, content),
-  generate: (message, memories, language) => generateSupportDraft(message, memories, language),
-  generateGuest: (message, language) => generateGuestDraft(message, language),
+  recallIssues: (customerId, query) => customerMemory.recallIssues(customerId, query),
+  retainIssueUpdate: (customerId, input) => customerMemory.retainIssueUpdate(customerId, input),
+  generate: (message, memories, language, relevantIssues, verifiedKnowledge, image) => generateSupportDraft(message, memories, language, undefined, relevantIssues, verifiedKnowledge, image),
+  generateGuest: (message, language, verifiedKnowledge, image) => generateGuestDraft(message, language, undefined, verifiedKnowledge, image),
   summarizeHandoff: (messages) => generateHandoffSummary(messages),
   store: createConversationStore(env.DATABASE_PATH),
 }) {
@@ -133,7 +175,7 @@ export function createApp(dependencies: ChatDependencies = {
   const customerFor = (request: Request) => (request as AuthenticatedRequest).authenticatedCustomerId!;
 
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "32kb" }));
+  app.use(express.json({ limit: "4.5mb" }));
 
   app.get("/api/health", (_request, response) => {
     response.status(200).json({ status: "ok" });
@@ -173,6 +215,13 @@ export function createApp(dependencies: ChatDependencies = {
   const audioBodyError = (error: Error & { status?: number }, _request: Request, response: Response, next: NextFunction) => {
     if (error.status === 413) {
       response.status(413).json({ error: "Recording is too large. Keep recordings under 5 MB and 60 seconds." });
+      return;
+    }
+    next(error);
+  };
+  const jsonBodyError = (error: Error & { status?: number; type?: string }, _request: Request, response: Response, next: NextFunction) => {
+    if (error.status === 413 || error.type === "entity.too.large") {
+      response.status(413).json({ error: "Attachment is too large. Use a JPEG, PNG, or WebP image under 3 MB." });
       return;
     }
     next(error);
@@ -232,15 +281,27 @@ export function createApp(dependencies: ChatDependencies = {
     response.json({ faqs: searchFaq(query ?? "") });
   });
 
+  app.use(jsonBodyError);
+
   app.post("/api/guest/chat", requireOrigin, async (request, response) => {
     const parsed = guestChatSchema.safeParse(request.body);
     if (!parsed.success) {
-      response.status(400).json({ error: "Provide a message between 1 and 4000 characters." });
+      response.status(400).json({ error: "Provide a message between 1 and 4000 characters and a valid JPEG, PNG, or WebP image under 3 MB." });
       return;
     }
+    if (parsed.data.image && !hasExpectedImageSignature(parsed.data.image)) {
+      response.status(400).json({ error: "The attachment is not a valid JPEG, PNG, or WebP image." });
+      return;
+    }
+    const verifiedKnowledge = getGroundingFaqs(parsed.data.message);
     try {
-      const answer = sanitizeSensitiveText(await (dependencies.generateGuest ?? ((message, language) => generateGuestDraft(message, language)))(sanitizeSensitiveText(parsed.data.message), parsed.data.language ?? "English"));
-      response.status(200).json({ answer, guest: true });
+      const answer = sanitizeSensitiveText(await (dependencies.generateGuest ?? ((message, language, knowledge, image) => generateGuestDraft(message, language, undefined, knowledge, image)))(sanitizeSensitiveText(parsed.data.message), parsed.data.language ?? "English", verifiedKnowledge, parsed.data.image));
+      response.status(200).json({
+        answer,
+      guest: true,
+      ...(parsed.data.image ? { image: { mediaType: parsed.data.image.mediaType, analyzed: true } } : {}),
+      ...(verifiedKnowledge.length ? { knowledgeSources: verifiedKnowledge.map((entry) => entry.question) } : {}),
+      });
     } catch (error) {
       console.error("Guest response generation failed:", error);
       response.status(502).json({ error: "The general response could not be generated." });
@@ -310,15 +371,51 @@ export function createApp(dependencies: ChatDependencies = {
     response.json({ conversations });
   });
 
+  app.delete("/api/customers/:customerId/conversations/:conversationId", requireOrigin, authenticate, (request, response) => {
+    const customerId = customerFor(request);
+    if (request.params.customerId !== customerId) {
+      response.status(403).json({ error: "This customer is not available to the authenticated session." });
+      return;
+    }
+    const conversationId = String(request.params.conversationId);
+    if (!dependencies.store.ownsConversation(customerId, conversationId)) {
+      response.status(404).json({ error: "Conversation was not found for this customer." });
+      return;
+    }
+    if (!dependencies.store.deleteConversation(customerId, conversationId)) {
+      response.status(404).json({ error: "Conversation was not found for this customer." });
+      return;
+    }
+    response.status(200).json({ deleted: true, conversationId });
+  });
+
+  app.post("/api/conversations/:conversationId/clear", requireOrigin, authenticate, (request, response) => {
+    const customerId = customerFor(request);
+    const conversationId = String(request.params.conversationId);
+    if (!dependencies.store.ownsConversation(customerId, conversationId)) {
+      response.status(404).json({ error: "Conversation was not found for this customer." });
+      return;
+    }
+    if (!dependencies.store.clearConversation(customerId, conversationId)) {
+      response.status(404).json({ error: "Conversation was not found for this customer." });
+      return;
+    }
+    response.status(200).json({ cleared: true, conversationId });
+  });
+
   app.post("/api/chat", requireOrigin, authenticate, async (request, response) => {
     const parsed = bodySchema.safeParse(request.body);
     if (!parsed.success) {
-      response.status(400).json({ error: "Provide a message between 1 and 4000 characters." });
+      response.status(400).json({ error: "Provide a message between 1 and 4000 characters and a valid JPEG, PNG, or WebP image under 3 MB." });
+      return;
+    }
+    if (parsed.data.image && !hasExpectedImageSignature(parsed.data.image)) {
+      response.status(400).json({ error: "The attachment is not a valid JPEG, PNG, or WebP image." });
       return;
     }
 
     const customerId = customerFor(request);
-    const { message, conversationId: requestedConversationId } = parsed.data;
+    const { message, conversationId: requestedConversationId, image } = parsed.data;
     const outcome = inferExplicitOutcome(message, parsed.data.outcome);
     if (parsed.data.customerId && parsed.data.customerId !== customerId) {
       response.status(403).json({ error: "This customer is not available to the authenticated session." });
@@ -342,9 +439,21 @@ export function createApp(dependencies: ChatDependencies = {
       return;
     }
 
+    let relevantIssues: IssueMemoryRecord[] = [];
+    let issueRecallAvailable = Boolean(dependencies.recallIssues);
+    if (dependencies.recallIssues) {
+      try {
+        relevantIssues = findRelevantIssues(message, await dependencies.recallIssues(customerId, message));
+      } catch (error) {
+        issueRecallAvailable = false;
+        console.error("Hindsight issue recall failed:", error);
+      }
+    }
+
+    const verifiedKnowledge = getGroundingFaqs(image ? `${message} image attachment` : message);
     let answer: string;
     try {
-      answer = sanitizeSensitiveText(await dependencies.generate(sanitizeSensitiveText(message), memories, parsed.data.language ?? "English"));
+      answer = sanitizeSensitiveText(await dependencies.generate(sanitizeSensitiveText(message), memories, parsed.data.language ?? "English", relevantIssues, verifiedKnowledge, image));
     } catch (error) {
       console.error("Groq response generation failed:", error);
       response.status(502).json({ error: "The support response could not be generated." });
@@ -367,6 +476,7 @@ export function createApp(dependencies: ChatDependencies = {
       `Customer: ${message}`,
       `Assistant: ${answer}`,
       `Known outcome: ${outcome}`,
+      ...(image ? ["Customer attached one image. Raw image data was not retained; only this support context note is stored."] : []),
       ...(outcome === "solution_failed" ? [`Customer explicitly reports the prior solution failed: ${message}`] : []),
     ].join("\n");
     let retention: { saved: boolean; error?: string };
@@ -378,6 +488,61 @@ export function createApp(dependencies: ChatDependencies = {
       retention = { saved: false, error: "This response was not saved to customer memory." };
     }
 
+    let issueRetention: { saved: boolean; updatedIssues: number; error?: string } | undefined;
+    if (dependencies.retainIssueUpdate && relevantIssues.length) {
+      const confirmation = detectIssueConfirmation(message);
+      const targetIssues = confirmation === "resolved" ? relevantIssues : relevantIssues.filter((issue) => issue.status === "unresolved");
+      const updates: Array<Omit<IssueMemoryRecord, "issueId" | "updatedAt">> = [];
+      if (confirmation === "resolved" && targetIssues.length === 1) {
+        const issue = targetIssues[0];
+        updates.push({
+          summary: issue.summary,
+          status: "resolved",
+          troubleshooting: issue.troubleshooting,
+          failedSuggestions: issue.failedSuggestions,
+          customerDetails: issue.customerDetails,
+          lastOutcome: "Customer explicitly confirmed the issue is resolved.",
+        });
+      } else if (confirmation === "unresolved" || outcome === "solution_failed") {
+        for (const issue of targetIssues) {
+          updates.push({
+            summary: issue.summary,
+            status: "unresolved",
+            troubleshooting: [...issue.troubleshooting, answer].slice(-8),
+            failedSuggestions: outcome === "solution_failed" ? [...issue.failedSuggestions, answer].slice(-8) : issue.failedSuggestions,
+            customerDetails: issue.customerDetails,
+            lastOutcome: outcome === "solution_failed" ? "Customer explicitly reports the prior solution failed." : "Customer explicitly confirmed the issue is still unresolved.",
+          });
+        }
+      }
+      if (updates.length) {
+        try {
+          await Promise.all(updates.map((update) => dependencies.retainIssueUpdate!(customerId, update)));
+          issueRetention = { saved: true, updatedIssues: updates.length };
+        } catch (error) {
+          console.error("Hindsight issue update failed:", error);
+          issueRetention = { saved: false, updatedIssues: 0, error: "Issue status was not saved to customer memory." };
+        }
+      }
+    }
+
+    if (dependencies.retainIssueUpdate && relevantIssues.length === 0 && outcome === "unknown" && looksLikeNewIssue(message) && detectIssueConfirmation(message) === "none") {
+      try {
+        await dependencies.retainIssueUpdate(customerId, {
+          summary: message.slice(0, 200),
+          status: "unresolved",
+          troubleshooting: [],
+          failedSuggestions: [],
+          customerDetails: [],
+          lastOutcome: "Customer reported a new issue.",
+        });
+        issueRetention = { saved: true, updatedIssues: 1 };
+      } catch (error) {
+        console.error("Hindsight new issue record failed:", error);
+        issueRetention = { saved: false, updatedIssues: 0, error: "Issue status was not saved to customer memory." };
+      }
+    }
+
     response.status(200).json({
       ...persisted,
       answer,
@@ -385,6 +550,12 @@ export function createApp(dependencies: ChatDependencies = {
       regenerated: parsed.data.editOfMessageId !== undefined,
       memories,
       retention,
+      recall: { available: true, count: memories.length },
+      continuity: { available: issueRecallAvailable, count: relevantIssues.length },
+      ...(image ? { image: { mediaType: image.mediaType, analyzed: true } } : {}),
+      ...(verifiedKnowledge.length ? { knowledgeSources: verifiedKnowledge.map((entry) => entry.question) } : {}),
+      ...(relevantIssues.length ? { continuityIssues: privacySafeContinuity(relevantIssues) } : {}),
+      ...(issueRetention ? { issueRetention } : {}),
     });
   });
 

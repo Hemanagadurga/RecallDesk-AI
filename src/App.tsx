@@ -1,17 +1,54 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ChangeEvent, type FormEvent, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
+import { Check, Copy, Mic, MoreHorizontal, Paperclip, Pencil, Search, Send, Square, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, X } from 'lucide-react'
 import './App.css'
 import { detectSpeechLocale, selectSpeechVoice, SpeechPlaybackCoordinator } from './speech'
 import { copyHandoffSummary } from './handoff'
+import { releaseImagePreview, validateImageFile, type ValidImageAttachment } from './imageAttachment'
 
 type Customer = { id: string; name: string }
+type ConversationSummary = { id: string; title: string; lastActivity: string; messageCount: number }
+type RecallStatus = { available: boolean; count: number; error?: string }
+type ContinuityStatus = { available: boolean; count: number }
+type ContinuityIssue = { issueId: string; summary: string; status: 'unresolved' | 'resolved'; troubleshooting: string[]; failedSuggestions: string[]; lastOutcome: string }
+type IssueRetention = { saved: boolean; updatedIssues: number; error?: string }
 type Memory = { text: string; type: string }
 type Retention = { saved: boolean; error?: string }
 type Feedback = { outcome: 'solution_failed' | 'solution_worked'; saved: boolean; error?: string; saving?: boolean }
 type Faq = { id: string; question: string; answer: string }
-type ChatMessage = { id?: number; conversationId?: string; pendingId?: string; editedFromMessageId?: number; regenerated?: boolean; role: 'user' | 'assistant'; text: string; memories?: Memory[]; retention?: Retention; feedback?: Feedback }
+type ChatMessage = { id?: number; conversationId?: string; pendingId?: string; editedFromMessageId?: number; regenerated?: boolean; role: 'user' | 'assistant'; text: string; memories?: Memory[]; recallStatus?: RecallStatus; continuityStatus?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; feedback?: Feedback }
 const demoCustomers: Customer[] = [{ id: 'alice', name: 'Alice Morgan' }, { id: 'jordan', name: 'Jordan Lee' }, { id: 'sam', name: 'Sam Rivera' }]
 const speechPlayback = new SpeechPlaybackCoordinator()
+
+function formatActivity(value: string) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+}
+
+function conversationTitle(messages: Array<{ role: string; content: string }>) {
+  const first = messages.find((message) => message.role === 'user')?.content ?? messages[0]?.content ?? ''
+  return first.replace(/\s+/g, ' ').trim().slice(0, 52) || 'Empty conversation'
+}
+
+type IconButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode }
+
+function IconButton({ label, children, className = '', ...props }: IconButtonProps) {
+  return <button type="button" className={`icon-button ${className}`.trim()} aria-label={label} title={label} {...props}>{children}</button>
+}
+
+type Confirmation = { kind: 'delete' | 'clear'; title: string; description: string; confirmLabel: string; conversationId?: string }
+
+function ConfirmDialog({ confirmation, busy, onConfirm, onCancel }: { confirmation: Confirmation; busy: boolean; onConfirm: () => void; onCancel: () => void }) {
+  return <div className="dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onCancel() }}>
+    <div className="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+      <div className="confirm-heading"><span className="confirm-icon"><Trash2 size={18} aria-hidden="true" /></span><h2 id="confirm-title">{confirmation.title}</h2></div>
+      <p id="confirm-description">{confirmation.description}</p>
+      <div className="confirm-actions"><button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>Cancel</button><button type="button" className="danger-button" disabled={busy} onClick={onConfirm}>{busy ? 'Working…' : confirmation.confirmLabel}</button></div>
+    </div>
+  </div>
+}
 
 function SpeechControl({ text }: { text: string }) {
   const [speaking, setSpeaking] = useState(false)
@@ -109,10 +146,11 @@ function SpeechControl({ text }: { text: string }) {
 
   useEffect(() => () => stopRef.current(), [])
 
+  const listening = speaking || checkingVoice
   return <div className="speech-control">
-    <button type="button" className="speech-button" aria-label={speaking ? 'Stop reading response' : 'Read response aloud'} onClick={() => speaking || checkingVoice ? stop() : void play()}>
-      {speaking ? '■ Stop' : checkingVoice ? 'Cancel' : '🔊 Listen'}
-    </button>
+    <IconButton label={listening ? 'Stop reading response' : 'Read response aloud'} className="speech-button" aria-pressed={listening} onClick={() => listening ? stop() : void play()}>
+      {listening ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
+    </IconButton>
     {status && <span className="speech-status" role="status">{status}</span>}
   </div>
 }
@@ -120,10 +158,10 @@ function SpeechControl({ text }: { text: string }) {
 function HandoffPanel({ summary, loading, error, copied, onCopy, onClose }: { summary: string; loading: boolean; error: string; copied: boolean; onCopy: () => void; onClose: () => void }) {
   if (!summary && !loading && !error) return null
   return <section className="handoff-panel" aria-live="polite" aria-label="Prepared handoff summary">
-    <div className="handoff-panel-heading"><strong>Prepared handoff summary</strong><button type="button" aria-label="Close handoff summary" onClick={onClose}>Close</button></div>
+    <div className="handoff-panel-heading"><strong>Prepared handoff summary</strong><IconButton label="Close handoff summary" onClick={onClose}><X size={16} aria-hidden="true" /></IconButton></div>
     {loading ? <div className="handoff-panel-body"><p>Preparing summary from this conversation…</p></div> : summary ? <>
       <div className="handoff-panel-body"><pre>{summary}</pre></div>
-      <div className="handoff-panel-footer"><span>Prepared text only. No human has been contacted.</span><button type="button" onClick={onCopy}>{copied ? 'Copied' : 'Copy summary'}</button></div>
+      <div className="handoff-panel-footer"><span>Prepared text only. No human has been contacted.</span><IconButton label={copied ? 'Summary copied' : 'Copy handoff summary'} className="handoff-copy" aria-pressed={copied} onClick={onCopy}>{copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}</IconButton></div>
     </> : <div className="handoff-panel-body"><p className="handoff-error" role="alert">{error}</p></div>}
   </section>
 }
@@ -214,16 +252,34 @@ function VoiceInput({ guest, disabled, onTranscript }: { guest: boolean; disable
   }, [])
 
   return <div className="voice-input">
-    {!recording ? <button type="button" className="mic-button" aria-label="Record voice message" title="Record voice message" disabled={disabled || processing} onClick={() => void startRecording()}>🎙</button> : <>
-      <button type="button" className="mic-button recording" aria-label="Stop recording" title="Stop recording" onClick={() => stopRecording()}>■</button>
-      <button type="button" className="cancel-recording" onClick={() => stopRecording(true)}>Cancel</button>
+    {!recording ? <IconButton label="Record voice message" className="mic-button" disabled={disabled || processing} onClick={() => void startRecording()}><Mic size={16} aria-hidden="true" /></IconButton> : <>
+      <IconButton label="Stop recording" className="mic-button recording" onClick={() => stopRecording()}><Square size={14} aria-hidden="true" /></IconButton>
+      <IconButton label="Cancel recording" className="cancel-recording" onClick={() => stopRecording(true)}><X size={15} aria-hidden="true" /></IconButton>
     </>}
     {status && <span className="voice-status" role="status">{processing ? 'Processing…' : status}</span>}
   </div>
 }
 
 function FaqSection({ query, onQuery, faqs, loading }: { query: string; onQuery: (value: string) => void; faqs: Faq[]; loading: boolean }) {
-  return <details className="faq-section"><summary>Frequently asked questions</summary><label className="faq-search"><span>Search general support FAQs</span><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search tracking, order details..." /></label>{loading ? <p className="faq-empty">Searching…</p> : faqs.length ? <ul className="faq-results">{faqs.map((faq) => <li key={faq.id}><strong>{faq.question}</strong><p>{faq.answer}</p></li>)}</ul> : <p className="faq-empty">No matching general FAQ. Ask a guest question or sign in for personalized support.</p>}<small>General information only; no seller-specific policies are available here.</small></details>
+  return <details className="faq-section"><summary>Frequently asked questions</summary><label className="faq-search"><span>Search general support FAQs</span><span className="faq-input-wrap"><Search size={14} aria-hidden="true" /><input value={query} onChange={(event) => onQuery(event.target.value)} placeholder="Search tracking, order details..." /></span></label>{loading ? <p className="faq-empty">Searching…</p> : faqs.length ? <ul className="faq-results">{faqs.map((faq) => <li key={faq.id}><strong>{faq.question}</strong><p>{faq.answer}</p></li>)}</ul> : <p className="faq-empty">No matching general FAQ. Ask a guest question or sign in for personalized support.</p>}<small>General information only; no seller-specific policies are available here.</small></details>
+}
+
+function MemoryActivityPanel({ message, children }: { message?: ChatMessage; children?: ReactNode }) {
+  const recalled = message?.memories ?? []
+  const recallStatus = message?.recallStatus
+  const continuity = message?.continuityIssues ?? []
+  const continuityStatus = message?.continuityStatus
+  return <>
+    <div className="memory-title"><span className="memory-icon">M</span><div><h2>Memory activity</h2><p>Only genuine retrieved customer context</p></div></div><div className="memory-divider" />
+    {!message ? <div className="memory-empty"><span className="memory-empty-icon">?</span><strong>No memory activity yet</strong><span>Relevant history will appear after the first response.</span></div> : recallStatus?.available === false ? <div className="memory-state error" role="status"><strong>Retrieval unavailable</strong><span>{recallStatus.error ?? 'Customer memory could not be checked for this response.'}</span></div> : recalled.length ? <><div className="activity-label"><span className="activity-dot recall-dot" />RECALLED THIS TURN</div><ul className="memory-list">{recalled.map((memory, index) => <li key={`${index}-${memory.text}`}><span className="memory-type">{memory.type}</span><p>{memory.text}</p></li>)}</ul></> : <div className="memory-state" role="status"><strong>No relevant memories found</strong><span>No customer history matched this response.</span></div>}
+    <div className="memory-divider" />
+    {continuityStatus?.available === false ? <div className="memory-state error" role="status"><strong>Issue history unavailable</strong><span>Previous issue records could not be checked.</span></div> : continuity.length ? <><div className="activity-label"><span className="activity-dot recall-dot" />PREVIOUS ISSUES</div><ul className="issue-list">{continuity.map((issue) => <li key={issue.issueId}><div className="issue-heading"><strong>{issue.summary}</strong><span className={`issue-status ${issue.status}`}>{issue.status}</span></div>{issue.lastOutcome && <p>{issue.lastOutcome}</p>}{issue.failedSuggestions.length > 0 && <p className="issue-failed">Failed suggestions: {issue.failedSuggestions.join(' · ')}</p>}</li>)}</ul></> : message && <div className="memory-state" role="status"><strong>No related previous issues</strong><span>No unresolved issue record matched this message.</span></div>}
+    {message?.retention && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.retention.saved ? 'save-dot' : 'failed-dot'}`} />{message.retention.saved ? 'RETAINED THIS TURN' : 'NOT RETAINED'}</div><p>{message.retention.saved ? "This interaction was sent to the customer's Hindsight bank." : message.retention.error}</p></div>}
+    {message?.issueRetention && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.issueRetention.saved ? 'save-dot' : 'failed-dot'}`} />{message.issueRetention.saved ? 'ISSUE STATUS SAVED' : 'ISSUE STATUS NOT SAVED'}</div><p>{message.issueRetention.saved ? `Updated ${message.issueRetention.updatedIssues} issue record(s).` : message.issueRetention.error}</p></div>}
+    {message?.feedback && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.feedback.saved ? 'save-dot' : 'failed-dot'}`} />{message.feedback.saved ? 'FEEDBACK RETAINED' : 'FEEDBACK NOT RETAINED'}</div><p>{message.feedback.saving ? 'Saving outcome to Hindsight...' : message.feedback.saved ? `Recorded ${message.feedback.outcome}.` : message.feedback.error}</p></div>}
+    {children}
+    <div className="privacy-note"><span>i</span><p>Each demo customer has a separate memory bank. Switching customers never shares their history.</p></div>
+  </>
 }
 
 function App() {
@@ -236,13 +292,17 @@ function App() {
   const [faqLoading, setFaqLoading] = useState(false)
   const [guestMode, setGuestMode] = useState(false)
   const [guestInput, setGuestInput] = useState('')
-  const [guestMessages, setGuestMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([])
+  const [guestMessages, setGuestMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string; image?: ValidImageAttachment }>>([])
+  const [guestCopiedIndex, setGuestCopiedIndex] = useState<number | null>(null)
   const [guestSending, setGuestSending] = useState(false)
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [copiedMessageId, setCopiedMessageId] = useState<number | null>(null)
   const [conversations, setConversations] = useState<Record<string, ChatMessage[]>>({})
   const [conversationIds, setConversationIds] = useState<Record<string, string>>({})
+  const [conversationList, setConversationList] = useState<Record<string, ConversationSummary[]>>({})
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null)
+  const [managingConversation, setManagingConversation] = useState(false)
   const [input, setInput] = useState('')
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [sending, setSending] = useState(false)
@@ -251,7 +311,14 @@ function App() {
   const [handoffLoading, setHandoffLoading] = useState(false)
   const [handoffError, setHandoffError] = useState('')
   const [handoffCopied, setHandoffCopied] = useState(false)
+  const [attachment, setAttachment] = useState<ValidImageAttachment | null>(null)
+  const [memoryAlert, setMemoryAlert] = useState('')
+  const [historyMenuId, setHistoryMenuId] = useState<string | null>(null)
+  const [activeMenuOpen, setActiveMenuOpen] = useState(false)
   const messageListRef = useRef<HTMLDivElement>(null)
+  const imageInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => () => releaseImagePreview(attachment), [attachment])
 
   useEffect(() => {
     fetch('/api/auth/session', { credentials: 'same-origin' })
@@ -290,6 +357,12 @@ function App() {
       if (!result.customerId || !result.name) throw new Error('The server returned an incomplete sign-in session.')
       setConversations({})
       setConversationIds({})
+      setConversationList({})
+      setConfirmation(null)
+      removeAttachment()
+      setMemoryAlert('')
+      setHistoryMenuId(null)
+      setActiveMenuOpen(false)
       setHandoffSummary('')
       setHandoffError('')
       setCustomer({ id: result.customerId, name: result.name })
@@ -307,6 +380,12 @@ function App() {
       setCustomer(null)
       setConversations({})
       setConversationIds({})
+      setConversationList({})
+      setConfirmation(null)
+      removeAttachment()
+      setMemoryAlert('')
+      setHistoryMenuId(null)
+      setActiveMenuOpen(false)
       setHandoffSummary('')
       setHandoffError('')
       setInput('')
@@ -326,11 +405,17 @@ function App() {
         if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
         if (response.status === 403) throw new Error('This account cannot access that customer history.')
         if (!response.ok) throw new Error('Could not load saved customer conversations.')
-        return response.json() as Promise<{ conversations: Array<{ id: string; messages: Array<{ id: number; role: 'user' | 'assistant'; content: string; editedFromMessageId?: number }> }> }>
+        return response.json() as Promise<{ conversations: Array<{ id: string; updatedAt?: string; messages: Array<{ id: number; role: 'user' | 'assistant'; content: string; editedFromMessageId?: number }> }> }>
       })
       .then(({ conversations: saved }) => {
         const latest = saved.at(-1)
-        setConversationIds((current) => ({ ...current, [customerId]: latest?.id ?? '' }))
+        setConversationIds((current) => ({ ...current, [customerId]: latest?.id ?? current[customerId] ?? '' }))
+        setConversationList((current) => ({ ...current, [customerId]: saved.map((conversation) => ({
+          id: conversation.id,
+          title: conversationTitle(conversation.messages),
+          lastActivity: conversation.updatedAt ?? '',
+          messageCount: conversation.messages.length,
+        })) }))
         setConversations((current) => ({ ...current, [customerId]: saved.flatMap((conversation) => conversation.messages.map((message, index, all) => ({ id: message.id, conversationId: conversation.id, editedFromMessageId: message.editedFromMessageId, regenerated: message.role === 'assistant' && Boolean(all[index - 1]?.editedFromMessageId), role: message.role, text: message.content }))) }))
       })
       .catch((cause: unknown) => { if (!(cause instanceof DOMException && cause.name === 'AbortError')) setError(cause instanceof Error ? cause.message : 'Could not load conversation history.') })
@@ -339,9 +424,12 @@ function App() {
   }, [customer?.id])
 
   const customerId = customer?.id ?? ''
-  const messages = customer ? conversations[customerId] ?? [] : []
+  const allMessages = customer ? conversations[customerId] ?? [] : []
+  const activeConversationId = conversationIds[customerId] ?? ''
+  const visibleEntries = allMessages.map((message, index) => ({ message, index })).filter(({ message }) => !message.conversationId || message.conversationId === activeConversationId)
+  const messages = visibleEntries.map(({ message }) => message)
+  const conversationsForCustomer = conversationList[customerId] ?? []
   const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant')
-  const recalled = lastAssistant?.memories ?? []
   const selectedCustomer = customer
 
   useEffect(() => {
@@ -356,22 +444,37 @@ function App() {
   async function sendMessage(event: FormEvent) {
     event.preventDefault()
     const message = input.trim()
+    const image = attachment
     if (!message || !customerId || sending) return
     const selectedId = customerId
     const pendingId = crypto.randomUUID()
     setError('')
+    setMemoryAlert('')
     setHandoffSummary('')
     setHandoffError('')
     setSending(true)
     setInput('')
     setConversations((current) => ({ ...current, [selectedId]: [...(current[selectedId] ?? []), { pendingId, role: 'user', text: message }] }))
     try {
-      const response = await fetch('/api/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, ...(conversationIds[selectedId] ? { conversationId: conversationIds[selectedId] } : {}) }) })
-      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; retention?: Retention; error?: string }
+      const response = await fetch('/api/chat', {
+        method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message, ...(conversationIds[selectedId] ? { conversationId: conversationIds[selectedId] } : {}), ...(image ? { image: { dataUrl: image.dataUrl, mediaType: image.mediaType } } : {}) }),
+      })
+      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; error?: string }
       if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
+      if (response.status === 503) setMemoryAlert(result.error ?? 'Customer memory is unavailable.')
       if (!response.ok) throw new Error(result.error ?? 'The support request failed.')
-      if (result.conversationId) setConversationIds((current) => ({ ...current, [selectedId]: result.conversationId! }))
-      setConversations((current) => ({ ...current, [selectedId]: [...(current[selectedId] ?? []).map((item) => item.pendingId === pendingId ? { ...item, id: result.userMessageId, conversationId: result.conversationId, pendingId: undefined } : item), { id: result.assistantMessageId, conversationId: result.conversationId, role: 'assistant', text: result.answer ?? 'The support response was empty.', memories: result.memories ?? [], retention: result.retention ?? { saved: false, error: 'Memory status was not returned by the server.' } }] }))
+      if (image) { setAttachment(null); releaseImagePreview(image) }
+      if (result.conversationId) {
+        setConversationIds((current) => ({ ...current, [selectedId]: result.conversationId! }))
+        setConversationList((current) => {
+          const existing = current[selectedId] ?? []
+          const found = existing.find((item) => item.id === result.conversationId)
+          const entry: ConversationSummary = { id: result.conversationId!, title: conversationTitle([{ role: 'user', content: message }]), lastActivity: new Date().toISOString(), messageCount: (found?.messageCount ?? 0) + 2 }
+          return { ...current, [selectedId]: found ? existing.map((item) => item.id === result.conversationId ? entry : item) : [...existing, entry] }
+        })
+      }
+      setConversations((current) => ({ ...current, [selectedId]: [...(current[selectedId] ?? []).map((item) => item.pendingId === pendingId ? { ...item, id: result.userMessageId, conversationId: result.conversationId, pendingId: undefined } : item), { id: result.assistantMessageId, conversationId: result.conversationId, role: 'assistant', text: result.answer ?? 'The support response was empty.', memories: result.memories ?? [], recallStatus: result.recall ?? { available: true, count: result.memories?.length ?? 0 }, continuityStatus: result.continuity ?? { available: false, count: 0 }, continuityIssues: result.continuityIssues ?? [], issueRetention: result.issueRetention, image: result.image, retention: result.retention ?? { saved: false, error: 'Memory status was not returned by the server.' } }] }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'The support request failed.')
     } finally { setSending(false) }
@@ -385,10 +488,16 @@ function App() {
     setSending(true)
     try {
       const response = await fetch('/api/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: edited, conversationId: original.conversationId, editOfMessageId: original.id }) })
-      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; retention?: Retention; error?: string }
+      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; error?: string }
       if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
       if (!response.ok) throw new Error(result.error ?? 'The edited request could not be submitted.')
-      setConversations((current) => ({ ...current, [customerId]: [...(current[customerId] ?? []), { id: result.userMessageId, conversationId: result.conversationId, editedFromMessageId: original.id, role: 'user', text: edited }, { id: result.assistantMessageId, conversationId: result.conversationId, regenerated: true, role: 'assistant', text: result.answer ?? 'The support response was empty.', memories: result.memories ?? [], retention: result.retention ?? { saved: false, error: 'Memory status was not returned by the server.' } }] }))
+      setConversations((current) => ({ ...current, [customerId]: [...(current[customerId] ?? []), { id: result.userMessageId, conversationId: result.conversationId, editedFromMessageId: original.id, role: 'user', text: edited }, { id: result.assistantMessageId, conversationId: result.conversationId, regenerated: true, role: 'assistant', text: result.answer ?? 'The support response was empty.', memories: result.memories ?? [], recallStatus: result.recall ?? { available: true, count: result.memories?.length ?? 0 }, continuityStatus: result.continuity ?? { available: false, count: 0 }, continuityIssues: result.continuityIssues ?? [], issueRetention: result.issueRetention, retention: result.retention ?? { saved: false, error: 'Memory status was not returned by the server.' } }] }))
+      if (result.conversationId) setConversationList((current) => {
+        const existing = current[customerId] ?? []
+        const found = existing.find((item) => item.id === result.conversationId)
+        const entry: ConversationSummary = { id: result.conversationId!, title: conversationTitle([{ role: 'user', content: edited }]), lastActivity: new Date().toISOString(), messageCount: (found?.messageCount ?? 0) + 2 }
+        return { ...current, [customerId]: found ? existing.map((item) => item.id === result.conversationId ? entry : item) : [...existing, entry] }
+      })
       setEditingMessageId(null)
       setEditDraft('')
     } catch (cause) {
@@ -399,21 +508,30 @@ function App() {
   async function sendGuestMessage(event: FormEvent) {
     event.preventDefault()
     const message = guestInput.trim()
+    const image = attachment
     if (!message || guestSending) return
-    setGuestMessages((current) => [...current, { role: 'user', text: message }])
+    setGuestMessages((current) => [...current, { role: 'user', text: message, image }])
     setGuestInput('')
     setGuestSending(true)
     setError('')
     setHandoffSummary('')
     setHandoffError('')
     try {
-      const response = await fetch('/api/guest/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message }) })
+      const response = await fetch('/api/guest/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, image: image ? { dataUrl: image.dataUrl, mediaType: image.mediaType } : undefined }) })
       const result = await response.json() as { answer?: string; error?: string }
       if (!response.ok) throw new Error(result.error ?? 'General question could not be answered.')
       setGuestMessages((current) => [...current, { role: 'assistant', text: result.answer ?? 'No response was returned.' }])
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'General question could not be answered.')
-    } finally { setGuestSending(false) }
+    } finally { setGuestSending(false); releaseImagePreview(image); setAttachment(null) }
+  }
+
+  async function copyGuestAnswer(index: number, text: string) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setGuestCopiedIndex(index)
+      window.setTimeout(() => setGuestCopiedIndex(null), 1500)
+    } catch { setError('Could not copy this answer. Check clipboard permissions and try again.') }
   }
 
   async function copyAnswer(message: ChatMessage) {
@@ -423,6 +541,83 @@ function App() {
       setCopiedMessageId(message.id)
       window.setTimeout(() => setCopiedMessageId(null), 1500)
     } catch { setError('Could not copy this answer. Check clipboard permissions and try again.') }
+  }
+
+  async function attachImage(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setError('')
+    const result = await validateImageFile(file)
+    if (result.ok === false) {
+      setError(result.error)
+      return
+    }
+    releaseImagePreview(attachment)
+    setAttachment(result.image)
+  }
+
+  function removeAttachment() {
+    releaseImagePreview(attachment)
+    setAttachment(null)
+  }
+
+  function selectConversation(conversationId: string) {
+    setConversationIds((current) => ({ ...current, [customerId]: conversationId }))
+    setHistoryMenuId(null)
+    setActiveMenuOpen(false)
+    setHandoffSummary('')
+    setHandoffError('')
+    setEditingMessageId(null)
+  }
+
+  async function deleteConversation(conversationId: string) {
+    const selectedId = customerId
+    if (!selectedId || managingConversation) return
+    setManagingConversation(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/customers/${encodeURIComponent(selectedId)}/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE', credentials: 'same-origin' })
+      const result = await response.json().catch(() => ({})) as { error?: string }
+      if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
+      if (!response.ok) throw new Error(result.error ?? 'The conversation could not be deleted.')
+      const remaining = conversationsForCustomer.filter((item) => item.id !== conversationId)
+      setConversationList((current) => ({ ...current, [selectedId]: remaining }))
+      setConversations((current) => ({ ...current, [selectedId]: (current[selectedId] ?? []).filter((item) => item.conversationId !== conversationId) }))
+      setConversationIds((current) => current[selectedId] === conversationId ? { ...current, [selectedId]: remaining.at(-1)?.id ?? '' } : current)
+      setHandoffSummary('')
+      setHandoffError('')
+      setEditingMessageId(null)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The conversation could not be deleted.')
+    } finally {
+      setManagingConversation(false)
+      setConfirmation(null)
+    }
+  }
+
+  async function clearCurrentConversation() {
+    const selectedId = customerId
+    const conversationId = conversationIds[selectedId]
+    if (!selectedId || !conversationId || managingConversation) return
+    setManagingConversation(true)
+    setError('')
+    try {
+      const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/clear`, { method: 'POST', credentials: 'same-origin' })
+      const result = await response.json().catch(() => ({})) as { error?: string }
+      if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
+      if (!response.ok) throw new Error(result.error ?? 'The conversation could not be cleared.')
+      setConversations((current) => ({ ...current, [selectedId]: (current[selectedId] ?? []).filter((item) => item.conversationId !== conversationId) }))
+      setConversationList((current) => ({ ...current, [selectedId]: (current[selectedId] ?? []).map((item) => item.id === conversationId ? { ...item, title: 'Empty conversation', lastActivity: new Date().toISOString(), messageCount: 0 } : item) }))
+      setHandoffSummary('')
+      setHandoffError('')
+      setEditingMessageId(null)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'The conversation could not be cleared.')
+    } finally {
+      setManagingConversation(false)
+      setConfirmation(null)
+    }
   }
 
   async function prepareHandoffSummary() {
@@ -476,12 +671,16 @@ function App() {
       <header className="topbar"><a className="brand" href="#top"><span className="brand-mark">R</span><span>RecallDesk<span className="brand-ai"> AI</span></span></a><div className="topbar-actions">{customer && <><span className="signed-in-as">{customer.name}</span><button className="logout-button" onClick={() => void logout()}>Sign out</button></>}<div className="service-state"><span className="live-dot" /> Memory-powered support</div></div></header>
       {checkingSession ? <section className="auth-gate" role="status">Checking your sign-in session...</section> : !customer && guestMode ? <section className="auth-gate guest-gate" id="top">
         <div className="guest-card">
-          <div className="guest-heading"><div><span className="eyebrow">GUEST ACCESS</span><h1>General help, no account needed.</h1><p>Guest questions are not saved to customer history or memory.</p></div><div className="guest-actions"><div className="handoff-action-wrap"><button className="handoff-action" disabled={guestSending || handoffLoading || !guestMessages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{guestSending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : !guestMessages.some((message) => message.role === 'user') && <span className="handoff-hint">Send a message first to prepare a summary.</span>}</div><button className="logout-button" onClick={() => { setGuestMode(false); setGuestMessages([]); setError(''); setHandoffSummary(''); setHandoffError('') }}>Sign in</button></div></div>
+          <div className="guest-heading"><div><span className="eyebrow">GUEST ACCESS</span><h1>General help, no account needed.</h1><p>Guest questions are not saved to customer history or memory.</p></div><div className="guest-actions"><div className="handoff-action-wrap"><button className="handoff-action" disabled={guestSending || handoffLoading || !guestMessages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{guestSending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : !guestMessages.some((message) => message.role === 'user') && <span className="handoff-hint">Send a message first to prepare a summary.</span>}</div><button className="logout-button" onClick={() => { removeAttachment(); setMemoryAlert(''); setGuestMode(false); setGuestMessages([]); setGuestCopiedIndex(null); setError(''); setHandoffSummary(''); setHandoffError('') }}>Sign in</button></div></div>
           <FaqSection query={faqQuery} onQuery={setFaqQuery} faqs={faqs} loading={faqLoading} />
-          <div className="guest-transcript" aria-live="polite">{guestMessages.map((message, index) => <article className={`guest-message ${message.role}`} key={`${index}-${message.text.slice(0, 12)}`}><strong>{message.role === 'assistant' ? 'RecallDesk' : 'You'}</strong><div>{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : message.text}</div>{message.role === 'assistant' && <><SpeechControl text={message.text} /><button className="copy-button" onClick={() => void (navigator.clipboard?.writeText(message.text) ?? Promise.reject()).catch(() => setError('Could not copy this answer.'))}>Copy</button></>}</article>)}{guestSending && <p className="faq-empty">Preparing a general answer...</p>}</div>
+          <div className="guest-transcript" aria-live="polite">{guestMessages.map((message, index) => <article className={`guest-message ${message.role}`} key={`${index}-${message.text.slice(0, 12)}`}><strong>{message.role === 'assistant' ? 'RecallDesk' : 'You'}</strong><div>{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : message.text}</div>{message.role === 'user' && message.image && <div className="message-badge">Image attached</div>}{message.role === 'assistant' && <div className="message-actions"><SpeechControl text={message.text} /><IconButton label={guestCopiedIndex === index ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={guestCopiedIndex === index} onClick={() => void copyGuestAnswer(index, message.text)}>{guestCopiedIndex === index ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton></div>}</article>)}{guestSending && <p className="faq-empty">Preparing a general answer...</p>}</div>
           <HandoffPanel summary={handoffSummary} loading={handoffLoading} error={handoffError} copied={handoffCopied} onCopy={() => void copyPreparedSummary()} onClose={() => { setHandoffSummary(''); setHandoffError('') }} />
           {error && <div className="inline-error" role="alert">{error}</div>}
-          <form className="composer guest-composer" onSubmit={(event) => void sendGuestMessage(event)}><input value={guestInput} onChange={(event) => setGuestInput(event.target.value)} placeholder="Ask a general support question..." aria-label="Guest question" disabled={guestSending} /><VoiceInput guest disabled={guestSending} onTranscript={setGuestInput} /><button type="submit" disabled={guestSending || !guestInput.trim()}>Ask</button></form>
+          <form className="composer auth-composer guest-composer" onSubmit={(event) => void sendGuestMessage(event)}>
+            <input ref={imageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="visually-hidden" aria-label="Choose an image attachment" onChange={(event) => void attachImage(event)} />
+            {attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}
+            <div className="composer-row"><input value={guestInput} onChange={(event) => setGuestInput(event.target.value)} placeholder="Ask a general support question..." aria-label="Guest question" disabled={guestSending} /><IconButton label="Attach image" className="attach-button" disabled={guestSending} onClick={() => imageInputRef.current?.click()}><Paperclip size={16} aria-hidden="true" /></IconButton><VoiceInput guest disabled={guestSending} onTranscript={setGuestInput} /><button type="submit" className="send-button" disabled={guestSending || !guestInput.trim()} aria-label="Send guest question" title="Send guest question"><Send size={16} aria-hidden="true" /></button></div>
+          </form>
           <p className="guest-signin-note">Sign in for personalized answers based on your private customer history.</p>
         </div>
       </section> : !customer ? <section className="auth-gate" id="top">
@@ -491,26 +690,42 @@ function App() {
           <label>PASSWORD<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" required /></label>
           {error && <div className="inline-error login-error" role="alert">{error}</div>}
           <button type="submit" className="login-submit" disabled={!password}>Sign in</button>
-          <button type="button" className="guest-link" onClick={() => { setError(''); setHandoffSummary(''); setHandoffError(''); setGuestMode(true) }}>Explore FAQs and ask a general guest question</button>
+          <button type="button" className="guest-link" onClick={() => { removeAttachment(); setMemoryAlert(''); setError(''); setHandoffSummary(''); setHandoffError(''); setGuestCopiedIndex(null); setGuestMode(true) }}>Explore FAQs and ask a general guest question</button>
         </form>
       </section> : <section className="workspace" id="top">
         <div className="chat-column">
           <div className="page-heading"><div><span className="eyebrow">CUSTOMER SUPPORT</span><h1>Good support remembers.</h1><p>Every conversation gets more useful with customer history.</p></div></div>
           <section className="chat-card" aria-label="Customer support conversation">
-            <div className="chat-card-header"><div className="avatar">{selectedCustomer?.name.slice(0, 1) ?? '-'}</div><div><strong>{selectedCustomer?.name ?? 'Connecting...'}</strong><span>Customer conversation</span></div><div className="handoff-action-wrap"><button className="handoff-action" disabled={sending || loadingHistory || handoffLoading || !conversationIds[customerId] || !messages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{sending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : loadingHistory ? <span className="handoff-hint">Loading conversation history…</span> : !messages.some((message) => message.role === 'user') ? <span className="handoff-hint">Send a message first to prepare a summary.</span> : !conversationIds[customerId] && <span className="handoff-hint">Wait until the conversation is saved.</span>}</div><span className="secure-label">PRIVATE MEMORY</span></div>
+            <div className="chat-card-header"><div className="avatar">{selectedCustomer?.name.slice(0, 1) ?? '-'}</div><div><strong>{selectedCustomer?.name ?? 'Connecting...'}</strong><span>Customer conversation</span></div><div className="handoff-action-wrap"><button className="handoff-action" disabled={sending || loadingHistory || handoffLoading || !conversationIds[customerId] || !messages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{sending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : loadingHistory ? <span className="handoff-hint">Loading conversation history…</span> : !messages.some((message) => message.role === 'user') ? <span className="handoff-hint">Send a message first to prepare a summary.</span> : !conversationIds[customerId] && <span className="handoff-hint">Wait until the conversation is saved.</span>}</div><div className="header-menu-wrap"><IconButton label="More conversation actions" className="header-icon-button" aria-expanded={activeMenuOpen} onClick={() => setActiveMenuOpen((open) => !open)}><MoreHorizontal size={17} aria-hidden="true" /></IconButton>{activeMenuOpen && <div className="action-menu header-menu" role="menu"><button type="button" role="menuitem" disabled={sending || loadingHistory || managingConversation || !activeConversationId || messages.length === 0} onClick={() => { setActiveMenuOpen(false); setConfirmation({ kind: 'clear', title: 'Clear this conversation?', description: 'All messages in the currently selected conversation will be removed. Saved customer memories are not deleted, and other conversations stay unchanged.', confirmLabel: 'Clear chat' }) }}><Trash2 size={14} aria-hidden="true" /> Clear conversation</button></div>}</div><span className="secure-label">PRIVATE MEMORY</span></div>
+            <details className="history-panel">
+              <summary>Conversation history <span className="history-count">{conversationsForCustomer.length}</span></summary>
+              {loadingHistory ? <p className="history-empty">Loading conversations…</p> : conversationsForCustomer.length ? <>
+                <ul className="history-list">{conversationsForCustomer.map((item) => <li key={item.id} className={item.id === activeConversationId ? 'active' : ''}>
+                  <button type="button" className="history-select" disabled={sending || managingConversation} onClick={() => selectConversation(item.id)}>
+                    <span className="history-preview">{item.title}</span>
+                    <span className="history-meta">{item.messageCount} messages{formatActivity(item.lastActivity) ? ` · ${formatActivity(item.lastActivity)}` : ''}</span>
+                  </button>
+                  <IconButton label="More conversation actions" className="history-more" aria-expanded={historyMenuId === item.id} disabled={sending || managingConversation} onClick={() => setHistoryMenuId((current) => current === item.id ? null : item.id)}><MoreHorizontal size={15} aria-hidden="true" /></IconButton>
+                </li>)}</ul>
+                {historyMenuId && conversationsForCustomer.some((item) => item.id === historyMenuId) && <div className="action-menu history-action-menu" role="menu">
+                  <button type="button" role="menuitem" onClick={() => selectConversation(historyMenuId)}><Check size={14} aria-hidden="true" /> Open conversation</button>
+                  <button type="button" role="menuitem" onClick={() => { setHistoryMenuId(null); setConfirmation({ kind: 'delete', title: 'Delete this conversation?', description: 'This conversation and its messages will be removed. Saved customer memories are not deleted, and other conversations stay unchanged.', confirmLabel: 'Delete', conversationId: historyMenuId }) }}><Trash2 size={14} aria-hidden="true" /> Delete conversation</button>
+                </div>}
+              </> : <p className="history-empty">No saved conversations yet.</p>}
+            </details>
             <div className="message-list" aria-live="polite" ref={messageListRef}>
               {loadingHistory && <div className="empty-state">Loading saved conversations...</div>}
               {!loadingHistory && messages.length === 0 && <div className="empty-state"><div className="empty-icon">+</div><strong>Start a conversation</strong><span>Try "My order is delayed. What can you do?"</span></div>}
-              {messages.map((message, index) => <article className={`message-row ${message.role}`} key={message.id ?? message.pendingId ?? `${index}-${message.text.slice(0, 12)}`}>
+              {visibleEntries.map(({ message, index }) => <article className={`message-row ${message.role}`} key={message.id ?? message.pendingId ?? `${index}-${message.text.slice(0, 12)}`}>
                 {message.role === 'assistant' && <div className="assistant-avatar">R</div>}
                 <div className="message-content">{message.role === 'user' && editingMessageId === message.id ? <div className="edit-prompt"><textarea value={editDraft} onChange={(event) => setEditDraft(event.target.value)} aria-label="Edit your previous prompt" /><div><button disabled={sending || !editDraft.trim()} onClick={() => void resubmitEditedPrompt(index)}>Resubmit edited prompt</button><button disabled={sending} onClick={() => setEditingMessageId(null)}>Cancel</button></div></div> : <div className="bubble">{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : message.text}</div>}
                   {message.role === 'user' && message.editedFromMessageId && <div className="message-badge">Edited and resubmitted</div>}
-                  {message.role === 'user' && message.id && !message.pendingId && editingMessageId !== message.id && <button className="edit-button" onClick={() => { setEditingMessageId(message.id!); setEditDraft(message.text) }}>Edit prompt</button>}
+                  {message.role === 'user' && message.id && !message.pendingId && editingMessageId !== message.id && <IconButton label="Edit prompt" className="edit-button" disabled={sending} onClick={() => { setEditingMessageId(message.id!); setEditDraft(message.text) }}><Pencil size={14} aria-hidden="true" /></IconButton>}
                   {message.role === 'assistant' && message.regenerated && <div className="message-badge">Regenerated response</div>}
-                  {message.role === 'assistant' && <SpeechControl text={message.text} />}
-                  {message.role === 'assistant' && message.id && <button className="copy-button" onClick={() => void copyAnswer(message)}>{copiedMessageId === message.id ? 'Copied' : 'Copy'}</button>}
-                  {message.role === 'assistant' && message.retention && <div className={`save-status ${message.retention.saved ? 'saved' : 'not-saved'}`}><span>{message.retention.saved ? 'OK' : '!'}</span>{message.retention.saved ? 'Saved to customer memory' : message.retention.error}</div>}
-                  {message.role === 'assistant' && !message.feedback && <div className="outcome-actions"><span>Was this helpful?</span><button disabled={sending} onClick={() => void recordFeedback(index, 'solution_worked')}>It worked</button><button disabled={sending} onClick={() => void recordFeedback(index, 'solution_failed')}>Still not solved</button></div>}
+                  {message.role === 'assistant' && message.image?.analyzed && <div className="message-badge">Image attachment reviewed</div>}
+                  {message.role === 'assistant' && <div className="message-actions"><SpeechControl text={message.text} />{message.id && <IconButton label={copiedMessageId === message.id ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={copiedMessageId === message.id} onClick={() => void copyAnswer(message)}>{copiedMessageId === message.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton>}</div>}
+                  {message.role === 'assistant' && message.retention && <div className={`save-status ${message.retention.saved ? 'saved' : 'not-saved'}`}><span>{message.retention.saved ? <Check size={11} aria-hidden="true" /> : '!'}</span>{message.retention.saved ? 'Saved to customer memory' : message.retention.error}</div>}
+                  {message.role === 'assistant' && !message.feedback && <div className="outcome-actions"><span>Was this helpful?</span><IconButton label="This response worked" disabled={sending} onClick={() => void recordFeedback(index, 'solution_worked')}><ThumbsUp size={14} aria-hidden="true" /></IconButton><IconButton label="This response did not solve the issue" disabled={sending} onClick={() => void recordFeedback(index, 'solution_failed')}><ThumbsDown size={14} aria-hidden="true" /></IconButton></div>}
                   {message.role === 'assistant' && message.feedback && <div className={`save-status ${message.feedback.saved ? 'saved' : 'not-saved'}`}>{message.feedback.saving ? 'Saving feedback to customer memory...' : message.feedback.saved ? `Feedback saved: ${message.feedback.outcome === 'solution_failed' ? 'solution failed' : 'solution worked'}` : message.feedback.error}</div>}
                 </div>
               </article>)}
@@ -518,19 +733,21 @@ function App() {
             </div>
             <HandoffPanel summary={handoffSummary} loading={handoffLoading} error={handoffError} copied={handoffCopied} onCopy={() => void copyPreparedSummary()} onClose={() => { setHandoffSummary(''); setHandoffError('') }} />
             {error && <div className="inline-error" role="alert">{error}</div>}
-            <form className="composer" onSubmit={(event) => void sendMessage(event)}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell us what's going on..." aria-label="Your message" disabled={sending || loadingHistory} /><VoiceInput guest={false} disabled={sending || loadingHistory} onTranscript={setInput} /><button type="submit" disabled={sending || loadingHistory || !input.trim()} aria-label="Send message">{sending ? '...' : 'Send'}</button></form>
+            <form className="composer auth-composer" onSubmit={(event) => void sendMessage(event)}>
+              <input ref={imageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="visually-hidden" aria-label="Choose an image attachment" onChange={(event) => void attachImage(event)} />
+              {attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}
+              <div className="composer-row"><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell us what's going on..." aria-label="Your message" disabled={sending || loadingHistory} /><IconButton label="Attach image" className="attach-button" disabled={sending || loadingHistory} onClick={() => imageInputRef.current?.click()}><Paperclip size={16} aria-hidden="true" /></IconButton><VoiceInput guest={false} disabled={sending || loadingHistory} onTranscript={setInput} /><button type="submit" className="send-button" disabled={sending || loadingHistory || !input.trim()} aria-label="Send message" title="Send message"><Send size={16} aria-hidden="true" /></button></div>
+            </form>
             <div className="composer-footnote">Responses are informed by this customer's saved support history.</div>
           </section>
         </div>
         <aside className="memory-card" aria-label="Memory activity">
-          <div className="memory-title"><span className="memory-icon">M</span><div><h2>Memory activity</h2><p>Real customer context, from Hindsight</p></div></div><div className="memory-divider" />
-          {recalled.length > 0 ? <><div className="activity-label"><span className="activity-dot recall-dot" />RECALLED THIS TURN</div><ul className="memory-list">{recalled.map((memory, index) => <li key={`${index}-${memory.text}`}><span className="memory-type">{memory.type}</span><p>{memory.text}</p></li>)}</ul></> : <div className="memory-empty"><span className="memory-empty-icon">?</span><strong>No memories recalled yet</strong><span>Relevant history will appear here after a response.</span></div>}
-          {lastAssistant?.retention && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${lastAssistant.retention.saved ? 'save-dot' : 'failed-dot'}`} />{lastAssistant.retention.saved ? 'RETAINED THIS TURN' : 'NOT RETAINED'}</div><p>{lastAssistant.retention.saved ? "This interaction was sent to the customer's Hindsight bank." : lastAssistant.retention.error}</p></div>}
-          {lastAssistant?.feedback && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${lastAssistant.feedback.saved ? 'save-dot' : 'failed-dot'}`} />{lastAssistant.feedback.saved ? 'FEEDBACK RETAINED' : 'FEEDBACK NOT RETAINED'}</div><p>{lastAssistant.feedback.saving ? 'Saving outcome to Hindsight...' : lastAssistant.feedback.saved ? `Recorded ${lastAssistant.feedback.outcome}.` : lastAssistant.feedback.error}</p></div>}
-          <FaqSection query={faqQuery} onQuery={setFaqQuery} faqs={faqs} loading={faqLoading} />
-          <div className="privacy-note"><span>i</span><p>Each demo customer has a separate memory bank. Switching customers never shares their history.</p></div>
+          {memoryAlert && <div className="inline-error memory-alert" role="alert">{memoryAlert}</div>}
+          <MemoryActivityPanel message={lastAssistant}><FaqSection query={faqQuery} onQuery={setFaqQuery} faqs={faqs} loading={faqLoading} /></MemoryActivityPanel>
         </aside>
       </section>}
+      {(historyMenuId || activeMenuOpen) && <button type="button" className="menu-dismiss" aria-label="Close action menu" onClick={() => { setHistoryMenuId(null); setActiveMenuOpen(false) }} />}
+      {confirmation && <ConfirmDialog confirmation={confirmation} busy={managingConversation} onConfirm={() => { if (confirmation.kind === 'delete' && confirmation.conversationId) void deleteConversation(confirmation.conversationId); else void clearCurrentConversation() }} onCancel={() => { if (!managingConversation) setConfirmation(null) }} />}
       <footer>RecallDesk AI <span>|</span> Customer context, handled with care</footer>
     </main>
   )

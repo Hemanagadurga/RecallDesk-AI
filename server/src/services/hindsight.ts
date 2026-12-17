@@ -1,6 +1,7 @@
 import { HindsightClient } from "@vectorize-io/hindsight-client";
 import { env } from "../config/env.js";
 import { getDemoCustomer } from "../customers/demoCustomers.js";
+import { formatIssueRecord, parseIssueRecords, type IssueMemoryRecord } from "./issueMemory.js";
 import { sanitizeSensitiveText } from "./sensitiveText.js";
 
 export type HindsightPort = {
@@ -69,6 +70,20 @@ export function createCustomerMemoryService(client: HindsightPort) {
       await ensureBank(customer.bankId, `RecallDesk — ${customer.displayName}`);
       const result = await client.recall(customer.bankId, text, { maxTokens: 1200, budget: "low" });
       return result.results.map(({ text: memory, type }) => ({ text: sanitizeSensitiveText(memory), type: type ?? "unknown" }));
+    },
+
+    async recallIssues(customerId: string, query: string) {
+      const memories = await this.recall(customerId, `RecallDesk unresolved issue record: ${query.trim()}`);
+      return parseIssueRecords(memories);
+    },
+
+    async retainIssueUpdate(
+      customerId: string,
+      input: Omit<IssueMemoryRecord, "issueId" | "updatedAt"> & { updatedAt?: string },
+    ) {
+      const { text, record } = formatIssueRecord(customerId, input);
+      await this.retain(customerId, text);
+      return record;
     },
   };
 }

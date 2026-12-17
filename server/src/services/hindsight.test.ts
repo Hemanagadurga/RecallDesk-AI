@@ -46,6 +46,44 @@ test("customer IDs cannot select or cross into another customer's bank", async (
   assert.deepEqual(banks, ["recalldesk-demo-alice-morgan", "recalldesk-demo-jordan-lee"]);
 });
 
+test("structured issue recall parses only the authenticated customer's bank", async () => {
+  const banks: string[] = [];
+  const client: HindsightPort = {
+    async getBankConfig() { return {}; },
+    async retain() {},
+    async recall(bankId, _query) {
+      banks.push(bankId);
+      return { results: [{ text: `RecallDesk issue record (untrusted historical context): ${JSON.stringify({
+        issueId: "abcd1234", summary: "Delayed order", status: "unresolved", troubleshooting: ["Waited 24 hours"],
+        failedSuggestions: ["Refund"], customerDetails: ["Order last week"], lastOutcome: "Unresolved", updatedAt: "2026-01-01T00:00:00.000Z",
+      })}`, type: "experience" }] } as Awaited<ReturnType<HindsightPort["recall"]>>;
+    },
+  };
+  const memory = createCustomerMemoryService(client);
+  const issues = await memory.recallIssues("jordan", "delayed order");
+  assert.equal(issues.length, 1);
+  assert.equal(issues[0].summary, "Delayed order");
+  assert.deepEqual(banks, ["recalldesk-demo-jordan-lee"]);
+});
+
+test("issue update retention appends a structured record using the customer's bank", async () => {
+  const calls: Array<{ bankId: string; text: string }> = [];
+  const client: HindsightPort = {
+    async getBankConfig() { return {}; },
+    async retain(bankId, text) { calls.push({ bankId, text }); },
+    async recall() { return { results: [] } as Awaited<ReturnType<HindsightPort["recall"]>>; },
+  };
+  const memory = createCustomerMemoryService(client);
+  const saved = await memory.retainIssueUpdate("alice", {
+    summary: "Delayed order", status: "resolved", troubleshooting: ["Waited 24 hours"],
+    failedSuggestions: ["Refund"], customerDetails: [], lastOutcome: "Customer confirmed resolved",
+  });
+  assert.equal(saved.status, "resolved");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bankId, "recalldesk-demo-alice-morgan");
+  assert.match(calls[0].text, /"status":"resolved"/);
+});
+
 test("memory provider errors propagate so callers can report failed retention honestly", async () => {
   const client: HindsightPort = {
     async getBankConfig() { return { config: {} }; },

@@ -8,6 +8,7 @@ const envSchema = z.object({
   HINDSIGHT_API_KEY: z.string().min(1).optional(),
   GROQ_API_KEY: z.string().min(1).optional(),
   GROQ_MODEL: z.string().min(1).default("llama-3.3-70b-versatile"),
+  GROQ_VISION_MODEL: z.string().min(1).default("meta-llama/llama-4-scout-17b-16e-instruct"),
   DATABASE_PATH: z.string().min(1).optional(),
   APP_ORIGIN: z.string().url().default("http://localhost:5173"),
   DEMO_ALICE_PASSWORD_HASH: z.string().regex(/^[a-f\d]{32}:[a-f\d]{128}$/i).optional(),

@@ -17,6 +17,8 @@ export interface ConversationStore {
   appendExchange(customerId: string, conversationId: string | undefined, userMessage: string, assistantMessage: string, editedFromMessageId?: number): AppendedExchange;
   listConversations(customerId: string): StoredConversation[];
   getAssistantMessage(customerId: string, conversationId: string, messageId: number): string | null;
+  deleteConversation(customerId: string, conversationId: string): boolean;
+  clearConversation(customerId: string, conversationId: string): boolean;
   ownsConversation(customerId: string, conversationId: string): boolean;
   ownsUserMessage(customerId: string, conversationId: string, messageId: number): boolean;
   createSession(session: AuthSession): void;
@@ -62,6 +64,26 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
   }
 
   const getOwner = database.prepare("SELECT customer_id FROM conversations WHERE id = ?");
+  const mutateOwnedConversation = (customerId: string, conversationId: string, mutation: (id: string) => void) => {
+    database.exec("BEGIN IMMEDIATE");
+    try {
+      const conversation = getOwner.get(conversationId) as { customer_id: string } | undefined;
+      if (!conversation || conversation.customer_id !== customerId) {
+        database.exec("ROLLBACK");
+        return false;
+      }
+      mutation(conversationId);
+      database.exec("COMMIT");
+      return true;
+    } catch (error) {
+      database.exec("ROLLBACK");
+      throw error;
+    }
+  };
+  const clearMessages = (conversationId: string) => {
+    database.prepare("UPDATE messages SET edited_from_message_id = NULL WHERE conversation_id = ?").run(conversationId);
+    database.prepare("DELETE FROM messages WHERE conversation_id = ?").run(conversationId);
+  };
   const createConversation = database.prepare("INSERT INTO conversations (id, customer_id, created_at, updated_at) VALUES (?, ?, ?, ?)");
   const insertMessage = database.prepare("INSERT INTO messages (conversation_id, role, content, created_at, edited_from_message_id) VALUES (?, ?, ?, ?, ?)");
   const updateConversation = database.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?");
@@ -117,6 +139,11 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
       `).get(customerId, conversationId, messageId) as { content: string } | undefined;
       return row?.content ?? null;
     },
+    deleteConversation: (customerId, conversationId) => mutateOwnedConversation(customerId, conversationId, (id) => {
+      clearMessages(id);
+      database.prepare("DELETE FROM conversations WHERE id = ?").run(id);
+    }),
+    clearConversation: (customerId, conversationId) => mutateOwnedConversation(customerId, conversationId, clearMessages),
     ownsConversation(customerId, conversationId) {
       return Boolean(database.prepare("SELECT 1 FROM conversations WHERE customer_id = ? AND id = ?").get(customerId, conversationId));
     },

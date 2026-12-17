@@ -1,0 +1,447 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createApp } from "./app.js";
+import { createConversationStore } from "./storage/conversationStore.js";
+import { createDemoPasswordHash } from "./services/demoAuth.js";
+
+const testAuth = {
+  passwordHashes: {
+    alice: createDemoPasswordHash("alice-test-password", Buffer.alloc(16, 1)),
+    jordan: createDemoPasswordHash("jordan-test-password", Buffer.alloc(16, 2)),
+    sam: createDemoPasswordHash("sam-test-password", Buffer.alloc(16, 3)),
+  },
+  appOrigin: "http://localhost:5173",
+  sessionTtlMs: 60 * 60 * 1000,
+};
+const authenticatedFetchCookies = new Map<string, string>();
+const testOrigin = testAuth.appOrigin;
+
+function createTestApp(dependencies: Parameters<typeof createApp>[0]) {
+  return createApp({ ...dependencies!, auth: testAuth });
+}
+
+async function apiFetch(input: string | URL, init: RequestInit = {}) {
+  const url = new URL(input);
+  const headers = new Headers(init.headers);
+  if (init.method && init.method !== "GET" && !headers.has("origin")) headers.set("origin", testOrigin);
+  const cookie = authenticatedFetchCookies.get(url.origin);
+  if (cookie) headers.set("cookie", cookie);
+  return globalThis.fetch(input, { ...init, headers });
+}
+
+async function withServer(app: ReturnType<typeof createApp>, run: (baseUrl: string) => Promise<void>, loginCustomer: "alice" | "jordan" | "sam" | null = "alice") {
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => server.once("listening", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No server address");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  let cookie: string | null = null;
+  if (loginCustomer) {
+    const login = await globalThis.fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: testOrigin },
+      body: JSON.stringify({ customerId: loginCustomer, password: `${loginCustomer}-test-password` }),
+    });
+    assert.equal(login.status, 200);
+    cookie = login.headers.get("set-cookie")?.split(";")[0] ?? null;
+    assert.ok(cookie);
+    authenticatedFetchCookies.set(new URL(baseUrl).origin, cookie!);
+  }
+  try {
+    await run(baseUrl);
+  } finally {
+    authenticatedFetchCookies.delete(new URL(baseUrl).origin);
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+}
+
+const workingDependencies = () => ({
+  async recall(customerId: string, query: string) {
+    assert.equal(customerId, "alice");
+    assert.ok(query);
+    return [{ text: "The express shipping refund already failed.", type: "experience" }];
+  },
+  async generate(_message: string, memories: Array<{ text: string }>) {
+    assert.match(memories[0].text, /already failed/);
+    return "I will avoid repeating the failed refund and check the carrier status.";
+  },
+  async retain(_customerId: string, content: string) {
+    assert.match(content, /Known outcome: solution_failed/);
+  },
+  store: createConversationStore(":memory:"),
+});
+
+test("health, customer list, and successful chat return real workflow status", async () => {
+  let retainCount = 0;
+  const dependencies = workingDependencies();
+  const app = createTestApp({ ...dependencies, async retain(...args) { retainCount++; return dependencies.retain(...args); } });
+  await withServer(app, async (base) => {
+    const health = await apiFetch(`${base}/api/health`);
+    assert.equal(health.status, 200);
+    const customers = await apiFetch(`${base}/api/customers`).then((response) => response.json()) as { customers: Array<{ id: string; name: string }> };
+    assert.equal(customers.customers.length, 1);
+    assert.equal(customers.customers[0].id, "alice");
+    assert.ok(customers.customers.every((customer) => !("bankId" in customer)));
+
+    const response = await apiFetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ customerId: "alice", message: "My order is delayed", outcome: "solution_failed" }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { answer: string; conversationId: string; userMessageId: number; assistantMessageId: number; memories: Array<{ text: string }>; retention: { saved: boolean } };
+    assert.match(result.conversationId, /^[0-9a-f-]{36}$/);
+    assert.ok(Number.isInteger(result.userMessageId));
+    assert.ok(Number.isInteger(result.assistantMessageId));
+    assert.match(result.answer, /avoid repeating/);
+    assert.equal(result.memories[0].text, "The express shipping refund already failed.");
+    assert.deepEqual(result.retention, { saved: true });
+    assert.equal(retainCount, 1);
+    const saved = await apiFetch(`${base}/api/customers/alice/conversations`).then((item) => item.json()) as { conversations: Array<{ id: string; messages: Array<{ id: number; role: string; content: string }> }> };
+    assert.equal(saved.conversations[0].id, result.conversationId);
+    assert.deepEqual(saved.conversations[0].messages.map((message) => message.role), ["user", "assistant"]);
+    assert.deepEqual(saved.conversations[0].messages.map((message) => message.id), [result.userMessageId, result.assistantMessageId]);
+  });
+});
+
+test("invalid chat request and unknown customer are rejected", async () => {
+  const app = createTestApp(workingDependencies());
+  await withServer(app, async (base) => {
+    for (const [body, status] of [[{ customerId: "alice", message: " " }, 400], [{ customerId: "fake", message: "Help" }, 403], [{ customerId: "jordan", message: "Help" }, 403]] as const) {
+      const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(response.status, status);
+    }
+  });
+});
+
+test("recall and Groq failures stop the workflow with honest errors", async () => {
+  const recallApp = createTestApp({
+    async recall() { throw new Error("Hindsight offline"); },
+    async generate() { throw new Error("must not call Groq"); },
+    async retain() { throw new Error("must not retain"); },
+    store: createConversationStore(":memory:"),
+  });
+  const groqApp = createTestApp({
+    async recall() { return []; },
+    async generate() { throw new Error("Groq offline"); },
+    async retain() { throw new Error("must not retain"); },
+    store: createConversationStore(":memory:"),
+  });
+  for (const [app, status] of [[recallApp, 503], [groqApp, 502]] as const) {
+    await withServer(app, async (base) => {
+      const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "Help" }) });
+      assert.equal(response.status, status);
+    });
+  }
+});
+
+test("retention failure returns generated answer and explicit unsaved status", async () => {
+  const app = createTestApp({ ...workingDependencies(), async retain() { throw new Error("Hindsight unavailable"); } });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "My order is delayed" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { answer: string; retention: { saved: boolean; error: string } };
+    assert.match(result.answer, /avoid repeating/);
+    assert.equal(result.retention.saved, false);
+    assert.match(result.retention.error, /not saved/);
+  });
+});
+
+function feedbackFixture() {
+  const store = createConversationStore(":memory:");
+  const exchange = store.appendExchange("alice", undefined, "My order is delayed", "Try contacting the carrier.");
+  return {
+    store,
+    body: { customerId: "alice", conversationId: exchange.conversationId, messageId: exchange.assistantMessageId, outcome: "solution_failed" },
+  };
+}
+
+test("valid feedback retains the stored assistant response immediately", async () => {
+  let recorded = "";
+  const fixture = feedbackFixture();
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate() { return "Try contacting the carrier."; },
+    async retain(_customerId, content) { recorded = content; },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(fixture.body) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { saved: true });
+    assert.match(recorded, /solution_failed/);
+    assert.match(recorded, /Try contacting the carrier/);
+  });
+});
+
+test("feedback rejects nonexistent or mismatched message references and customer mismatch", async () => {
+  const fixture = feedbackFixture();
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate() { return "unused"; },
+    async retain() { throw new Error("must not retain invalid feedback"); },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    const otherConversation = fixture.store.appendExchange("alice", undefined, "A separate issue", "Use the order support form.");
+    const cases = [
+      { ...fixture.body, messageId: 999999 },
+      { ...fixture.body, conversationId: "00000000-0000-4000-8000-000000000000" },
+      { ...fixture.body, messageId: otherConversation.assistantMessageId },
+      { ...fixture.body, customerId: "jordan" },
+      { ...fixture.body, messageId: fixture.store.appendExchange("alice", fixture.body.conversationId, "Another user turn", "Another assistant answer").userMessageId },
+    ];
+    for (const body of cases) {
+      const response = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(response.status, body.customerId === "jordan" ? 403 : 404);
+      assert.equal((await response.json() as { saved?: boolean }).saved, undefined);
+    }
+  });
+});
+
+test("feedback rejects invalid outcomes and client-supplied fabricated response text", async () => {
+  const fixture = feedbackFixture();
+  let retainCount = 0;
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate() { return "unused"; },
+    async retain() { retainCount++; },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    for (const body of [
+      { ...fixture.body, outcome: "resolved" },
+      { customerId: fixture.body.customerId, conversationId: fixture.body.conversationId, outcome: fixture.body.outcome },
+      { ...fixture.body, assistantResponse: "Fabricated assistant response" },
+    ]) {
+      const response = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(response.status, 400);
+    }
+    assert.equal(retainCount, 0);
+  });
+});
+
+test("feedback retain failure is returned as failure", async () => {
+  const fixture = feedbackFixture();
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate() { return "unused"; },
+    async retain() { throw new Error("Hindsight offline"); },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(fixture.body) });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { saved: false, error: "Feedback was not saved to customer memory." });
+  });
+});
+
+test("exact synthetic UUID is absent from recalled activity, Groq context, retained text, and API JSON", async () => {
+  const uuid = "7f77fb7f-576a-458c-9bae-2fbc872b99e4";
+  let groqContext = "";
+  let retainedText = "";
+  const app = createTestApp({
+    async recall() { return [{ type: "experience", text: `Test memory had UUID ${uuid}` }]; },
+    async generate(_message, memories) {
+      groqContext = JSON.stringify(memories);
+      return `The stored verification reference was ${uuid}. I checked it.`;
+    },
+    async retain(_customerId, content) { retainedText = content; },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "What should I do?" }) });
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(groqContext, new RegExp(uuid));
+    assert.doesNotMatch(retainedText, new RegExp(uuid));
+    assert.doesNotMatch(body, new RegExp(uuid));
+    assert.match(body, /redacted identifier/);
+  });
+});
+
+test("failed 24-hour wait feedback and explanation are retained and passed into the next Groq turn", async () => {
+  const retained: string[] = [];
+  const fixture = feedbackFixture();
+  let recalledForGroq = "";
+  const app = createTestApp({
+    async recall() { return retained.slice(-2).map((text) => ({ text, type: "experience" })); },
+    async generate(_message, memories) {
+      recalledForGroq = memories.map((memory) => memory.text).join("\n");
+      return "Since waiting did not work, contact the seller for a delivery investigation.";
+    },
+    async retain(_customerId, content) { retained.push(content); },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    const feedbackBody = { ...fixture.body, messageId: fixture.store.appendExchange("alice", fixture.body.conversationId, "What should I do?", "Wait 24 hours for delivery.").assistantMessageId };
+    const feedback = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(feedbackBody) });
+    assert.equal(feedback.status, 200);
+    assert.match(retained[0], /solution_failed/);
+    assert.match(retained[0], /Wait 24 hours/);
+
+    const chat = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "The seller asked me to wait 24 hours, but that did not work. What should I do?" }) });
+    assert.equal(chat.status, 200);
+    assert.match(recalledForGroq, /solution_failed/);
+    assert.match(recalledForGroq, /Wait 24 hours/);
+    assert.match(retained.at(-1) ?? "", /Known outcome: solution_failed/);
+    assert.match(retained.at(-1) ?? "", /prior solution failed/i);
+  });
+});
+
+test("conversation history API redacts UUIDs from legacy SQLite responses", async () => {
+  const uuid = "7f77fb7f-576a-458c-9bae-2fbc872b99e4";
+  const store = createConversationStore(":memory:");
+  store.appendExchange("alice", undefined, "My order is delayed", `The old response accidentally included ${uuid}`);
+  const app = createTestApp({ ...workingDependencies(), store });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/customers/alice/conversations`);
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(body, new RegExp(uuid));
+    assert.match(body, /redacted identifier/);
+  });
+});
+
+test("demo login verifies passwords, reports session, and logout revokes it", async () => {
+  const app = createTestApp({ ...workingDependencies() });
+  await withServer(app, async (base) => {
+    const wrong = await globalThis.fetch(`${base}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", origin: testOrigin }, body: JSON.stringify({ customerId: "alice", password: "wrong-password" }) });
+    assert.equal(wrong.status, 401);
+    const login = await globalThis.fetch(`${base}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", origin: testOrigin }, body: JSON.stringify({ customerId: "alice", password: "alice-test-password" }) });
+    assert.equal(login.status, 200);
+    const cookie = login.headers.get("set-cookie")?.split(";")[0];
+    assert.match(login.headers.get("set-cookie") ?? "", /HttpOnly; SameSite=Lax/);
+    assert.ok(cookie);
+    const status = await globalThis.fetch(`${base}/api/auth/session`, { headers: { cookie: cookie! } }).then((response) => response.json()) as { authenticated: boolean; customerId: string; expiresAt: number };
+    assert.equal(status.authenticated, true);
+    assert.equal(status.customerId, "alice");
+    assert.ok(status.expiresAt > Date.now());
+    const logout = await globalThis.fetch(`${base}/api/auth/logout`, { method: "POST", headers: { cookie: cookie!, origin: testOrigin } });
+    assert.equal(logout.status, 204);
+    const revoked = await globalThis.fetch(`${base}/api/customers/alice/conversations`, { headers: { cookie: cookie! } });
+    assert.equal(revoked.status, 401);
+  });
+});
+
+test("protected APIs require a session and reject forged customer IDs before provider calls", async () => {
+  let providerCalls = 0;
+  const fixture = feedbackFixture();
+  const app = createTestApp({
+    async recall() { providerCalls++; return []; },
+    async generate() { providerCalls++; return "unused"; },
+    async retain() { providerCalls++; },
+    store: fixture.store,
+  });
+  await withServer(app, async (base) => {
+    assert.equal((await globalThis.fetch(`${base}/api/health`)).status, 200);
+    assert.equal((await globalThis.fetch(`${base}/api/customers`)).status, 401);
+    assert.equal((await globalThis.fetch(`${base}/api/customers/alice/conversations`)).status, 401);
+    const unauthChat = await globalThis.fetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json", origin: testOrigin }, body: JSON.stringify({ customerId: "alice", message: "Help" }) });
+    assert.equal(unauthChat.status, 401);
+    const unauthFeedback = await globalThis.fetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json", origin: testOrigin }, body: JSON.stringify(fixture.body) });
+    assert.equal(unauthFeedback.status, 401);
+    const forgedChat = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "jordan", message: "Help" }) });
+    assert.equal(forgedChat.status, 403);
+    const forgedHistory = await apiFetch(`${base}/api/customers/jordan/conversations`);
+    assert.equal(forgedHistory.status, 403);
+    const forgedFeedback = await apiFetch(`${base}/api/feedback`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...fixture.body, customerId: "jordan" }) });
+    assert.equal(forgedFeedback.status, 403);
+    assert.equal(providerCalls, 0);
+  });
+});
+
+test("Jordan session can read only Jordan history", async () => {
+  const store = createConversationStore(":memory:");
+  store.appendExchange("alice", undefined, "Alice private issue", "Alice response");
+  store.appendExchange("jordan", undefined, "Jordan private issue", "Jordan response");
+  const app = createTestApp({ ...workingDependencies(), store });
+  await withServer(app, async (base) => {
+    const customers = await apiFetch(`${base}/api/customers`).then((response) => response.json()) as { customers: Array<{ id: string }> };
+    assert.deepEqual(customers.customers.map((item) => item.id), ["jordan"]);
+    const ownHistory = await apiFetch(`${base}/api/customers/jordan/conversations`).then((response) => response.json()) as { conversations: Array<{ messages: Array<{ content: string }> }> };
+    assert.match(ownHistory.conversations[0].messages[0].content, /Jordan private issue/);
+    assert.equal((await apiFetch(`${base}/api/customers/alice/conversations`)).status, 403);
+  }, "jordan");
+});
+
+test("HTTPS deployment origin sets the Secure cookie attribute", async () => {
+  const app = createApp({ ...workingDependencies(), auth: { ...testAuth, appOrigin: "https://recall.example" } });
+  await withServer(app, async (base) => {
+    const login = await globalThis.fetch(`${base}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", origin: "https://recall.example" }, body: JSON.stringify({ customerId: "alice", password: "alice-test-password" }) });
+    assert.equal(login.status, 200);
+    assert.match(login.headers.get("set-cookie") ?? "", /; Secure/);
+  }, null);
+});
+
+test("wrong Origin is rejected on login and state-changing APIs", async () => {
+  const app = createTestApp(workingDependencies());
+  await withServer(app, async (base) => {
+    const login = await globalThis.fetch(`${base}/api/auth/login`, { method: "POST", headers: { "content-type": "application/json", origin: "https://attacker.example" }, body: JSON.stringify({ customerId: "alice", password: "alice-test-password" }) });
+    assert.equal(login.status, 403);
+    const chat = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { origin: "https://attacker.example", "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "Help" }) });
+    assert.equal(chat.status, 403);
+  }, null);
+});
+
+test("FAQ search is public, bounded, and returns editable-source answers", async () => {
+  const app = createTestApp(workingDependencies());
+  await withServer(app, async (base) => {
+    const matches = await apiFetch(`${base}/api/faq?q=tracking`).then((response) => response.json()) as { faqs: Array<{ question: string; answer: string }> };
+    assert.ok(matches.faqs.length >= 1);
+    assert.ok(matches.faqs.some((faq) => /tracking/i.test(`${faq.question} ${faq.answer}`)));
+    const invalid = await apiFetch(`${base}/api/faq?q=${"x".repeat(161)}`);
+    assert.equal(invalid.status, 400);
+  }, null);
+});
+
+test("guest chat calls only the guest generator and never recall, retain, or persist", async () => {
+  let recalled = false;
+  let retained = false;
+  let guestLanguage = "";
+  const store = createConversationStore(":memory:");
+  const app = createTestApp({
+    async recall() { recalled = true; return []; },
+    async generate() { throw new Error("authenticated generation must not run"); },
+    async generateGuest(_message, language) { guestLanguage = language; return "General answer without account access."; },
+    async retain() { retained = true; },
+    store,
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "How can I find tracking?", language: "Telugu" }) });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { answer: "General answer without account access.", guest: true });
+    assert.equal(guestLanguage, "Telugu");
+    assert.equal(recalled, false);
+    assert.equal(retained, false);
+    assert.deepEqual(store.listConversations("alice"), []);
+    const forged = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Hi", customerId: "alice" }) });
+    assert.equal(forged.status, 400);
+  }, null);
+});
+
+test("authenticated chat forwards selected language and edited prompts append a linked regeneration", async () => {
+  const store = createConversationStore(":memory:");
+  let seenLanguage: string | undefined;
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(_message, _memories, language) { seenLanguage = language; return `Answer in ${language}.`; },
+    async retain() {},
+    store,
+  });
+  await withServer(app, async (base) => {
+    const initial = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Where is my order?", language: "Hindi" }) });
+    const first = await initial.json() as { conversationId: string; userMessageId: number; answer: string };
+    assert.equal(seenLanguage, "Hindi");
+    const edit = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Where can I check the order tracking page?", language: "Hindi", conversationId: first.conversationId, editOfMessageId: first.userMessageId }) });
+    assert.equal(edit.status, 200);
+    const regenerated = await edit.json() as { regenerated: boolean; answer: string };
+    assert.equal(regenerated.regenerated, true);
+    assert.match(regenerated.answer, /Hindi/);
+    const saved = store.listConversations("alice")[0];
+    assert.equal(saved.messages.length, 4);
+    assert.equal(saved.messages[0].content, "Where is my order?");
+    assert.equal(saved.messages[2].editedFromMessageId, first.userMessageId);
+    assert.equal(saved.messages[2].content, "Where can I check the order tracking page?");
+  });
+});

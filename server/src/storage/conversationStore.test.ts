@@ -1,0 +1,84 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmdirSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { ConversationNotFoundError, createConversationStore } from "./conversationStore.js";
+
+test("conversations survive reopening the SQLite database and stay customer-scoped", () => {
+  const directory = mkdtempSync(join(tmpdir(), "recalldesk-history-"));
+  const path = join(directory, "history.sqlite");
+  try {
+    const firstStore = createConversationStore(path);
+    const firstExchange = firstStore.appendExchange("alice", undefined, "My order is late", "I will check the delivery status.");
+    const conversationId = firstExchange.conversationId;
+    firstStore.appendExchange("alice", conversationId, "That did not work", "I will try another option.");
+    firstStore.appendExchange("jordan", undefined, "My package is missing", "I can help with that.");
+    assert.throws(() => firstStore.appendExchange("jordan", conversationId, "Cross customer", "Should not append"), ConversationNotFoundError);
+    firstStore.close();
+
+    const reopenedStore = createConversationStore(path);
+    const alice = reopenedStore.listConversations("alice");
+    const jordan = reopenedStore.listConversations("jordan");
+    assert.equal(alice.length, 1);
+    assert.equal(alice[0].id, conversationId);
+    assert.equal(alice[0].messages[1].id, firstExchange.assistantMessageId);
+    assert.deepEqual(alice[0].messages.map((message) => message.content), [
+      "My order is late", "I will check the delivery status.", "That did not work", "I will try another option.",
+    ]);
+    assert.equal(jordan.length, 1);
+    assert.ok(jordan.every((conversation) => conversation.messages.every((message) => !message.content.includes("My order is late"))));
+    assert.equal(reopenedStore.getAssistantMessage("alice", conversationId, firstExchange.assistantMessageId), "I will check the delivery status.");
+    assert.equal(reopenedStore.getAssistantMessage("jordan", conversationId, firstExchange.assistantMessageId), null);
+    assert.equal(reopenedStore.getAssistantMessage("alice", conversationId, firstExchange.userMessageId), null);
+    reopenedStore.close();
+  } finally {
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test("hashed sessions survive reopening and expired sessions can be cleaned", () => {
+  const directory = mkdtempSync(join(tmpdir(), "recalldesk-session-"));
+  const path = join(directory, "sessions.sqlite");
+  const tokenHash = "a".repeat(64);
+  const expiresAt = Date.now() + 60_000;
+  try {
+    const firstStore = createConversationStore(path);
+    firstStore.createSession({ tokenHash, customerId: "alice", expiresAt });
+    firstStore.close();
+
+    const reopenedStore = createConversationStore(path);
+    assert.deepEqual(reopenedStore.getSession(tokenHash, Date.now()), { tokenHash, customerId: "alice", expiresAt });
+    assert.equal(reopenedStore.getSession(tokenHash, expiresAt), null);
+    reopenedStore.cleanupExpiredSessions(expiresAt);
+    assert.equal(reopenedStore.getSession(tokenHash, Date.now()), null);
+    reopenedStore.close();
+  } finally {
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});
+
+test("legacy message table receives the edit link column without losing existing transcript data", () => {
+  const directory = mkdtempSync(join(tmpdir(), "recalldesk-edit-migration-"));
+  const path = join(directory, "legacy.sqlite");
+  try {
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE conversations (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL REFERENCES conversations(id), role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+      INSERT INTO conversations VALUES ('legacy-conversation', 'alice', '2026-01-01', '2026-01-01');
+      INSERT INTO messages (conversation_id, role, content, created_at) VALUES ('legacy-conversation', 'user', 'Existing prompt', '2026-01-01');
+    `);
+    legacy.close();
+    const store = createConversationStore(path);
+    assert.equal(store.listConversations("alice")[0].messages[0].content, "Existing prompt");
+    assert.equal(store.listConversations("alice")[0].messages[0].editedFromMessageId, undefined);
+    store.close();
+  } finally {
+    unlinkSync(path);
+    rmdirSync(directory);
+  }
+});

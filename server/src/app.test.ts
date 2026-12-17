@@ -445,3 +445,64 @@ test("authenticated chat forwards selected language and edited prompts append a 
     assert.equal(saved.messages[2].content, "Where can I check the order tracking page?");
   });
 });
+
+test("guest handoff summary uses only submitted guest messages and never touches memory or persistence", async () => {
+  let summaryMessages: Array<{ role: string; content: string }> = [];
+  let summaryCalls = 0;
+  let memoryCalls = 0;
+  const store = createConversationStore(":memory:");
+  const app = createTestApp({
+    ...workingDependencies(), store,
+    async recall() { memoryCalls++; return []; },
+    async retain() { memoryCalls++; },
+    async summarizeHandoff(messages) { summaryCalls++; summaryMessages = messages; return "Pasos fallidos: reiniciar no funcionó. Pendiente: confirmar detalles."; },
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/guest/handoff-summary`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messages: [
+        { role: "user", content: "Mi equipo no enciende." },
+        { role: "assistant", content: "Prueba reiniciarlo." },
+        { role: "user", content: "Ya lo reinicié y no funcionó." },
+      ] }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { summary: string; preparedOnly: boolean };
+    assert.match(result.summary, /no funcionó/);
+    assert.equal(result.preparedOnly, true);
+    assert.match(summaryMessages[2].content, /no funcionó/);
+    assert.equal(summaryCalls, 1);
+    assert.equal(memoryCalls, 0);
+    assert.deepEqual(store.listConversations("alice"), []);
+    const empty = await apiFetch(`${base}/api/guest/handoff-summary`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ messages: [] }) });
+    assert.equal(empty.status, 400);
+    assert.equal(summaryCalls, 1);
+  }, null);
+});
+
+test("authenticated handoff summary reads only the owned conversation and rejects another customer's ID", async () => {
+  const store = createConversationStore(":memory:");
+  const own = store.appendExchange("alice", undefined, "My package has not arrived.", "Please check with the seller.");
+  const other = store.appendExchange("jordan", undefined, "Jordan private medical detail.", "Private answer.");
+  let summarizedText = "";
+  let memoryCalls = 0;
+  const app = createTestApp({
+    ...workingDependencies(), store,
+    async recall() { memoryCalls++; return []; },
+    async retain() { memoryCalls++; },
+    async summarizeHandoff(messages) { summarizedText = messages.map((message) => message.content).join(" "); return "Issue: package not arrived. Status: Not stated."; },
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/handoff-summary`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: own.conversationId }) });
+    assert.equal(response.status, 200);
+    assert.match(summarizedText, /My package/);
+    assert.doesNotMatch(summarizedText, /Jordan private/);
+    assert.equal(memoryCalls, 0);
+    const crossCustomer = await apiFetch(`${base}/api/handoff-summary`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: other.conversationId }) });
+    assert.equal(crossCustomer.status, 404);
+  });
+  await withServer(app, async (base) => {
+    const unauthorized = await apiFetch(`${base}/api/handoff-summary`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ conversationId: own.conversationId }) });
+    assert.equal(unauthorized.status, 401);
+  }, null);
+});

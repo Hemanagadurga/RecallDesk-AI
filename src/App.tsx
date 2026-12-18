@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ChangeEvent, type FormEvent, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { Check, Copy, Mic, MoreHorizontal, Paperclip, Pencil, Search, Send, Square, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, X } from 'lucide-react'
+import { Check, Copy, Image as ImageIcon, MessageCircle, Mic, MoreHorizontal, Pencil, Search, Send, Square, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, X } from 'lucide-react'
 import './App.css'
 import { detectSpeechLocale, selectSpeechVoice, SpeechPlaybackCoordinator } from './speech'
 import { copyHandoffSummary } from './handoff'
@@ -16,7 +16,8 @@ type Memory = { text: string; type: string }
 type Retention = { saved: boolean; error?: string }
 type Feedback = { outcome: 'solution_failed' | 'solution_worked'; saved: boolean; error?: string; saving?: boolean }
 type Faq = { id: string; question: string; answer: string }
-type ChatMessage = { id?: number; conversationId?: string; pendingId?: string; editedFromMessageId?: number; regenerated?: boolean; role: 'user' | 'assistant'; text: string; memories?: Memory[]; recallStatus?: RecallStatus; continuityStatus?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; feedback?: Feedback }
+type SentImage = Pick<ValidImageAttachment, 'dataUrl' | 'mediaType'>
+type ChatMessage = { id?: number; conversationId?: string; pendingId?: string; editedFromMessageId?: number; regenerated?: boolean; role: 'user' | 'assistant'; text: string; sentImage?: SentImage; memories?: Memory[]; recallStatus?: RecallStatus; continuityStatus?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean; fromEarlierTurn?: boolean }; retention?: Retention; feedback?: Feedback }
 const demoCustomers: Customer[] = [{ id: 'alice', name: 'Alice Morgan' }, { id: 'jordan', name: 'Jordan Lee' }, { id: 'sam', name: 'Sam Rivera' }]
 const speechPlayback = new SpeechPlaybackCoordinator()
 
@@ -29,7 +30,7 @@ function formatActivity(value: string) {
 
 function conversationTitle(messages: Array<{ role: string; content: string }>) {
   const first = messages.find((message) => message.role === 'user')?.content ?? messages[0]?.content ?? ''
-  return first.replace(/\s+/g, ' ').trim().slice(0, 52) || 'Empty conversation'
+  return first.replace(/\s+/g, ' ').trim().slice(0, 52) || 'Image attachment'
 }
 
 type IconButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode }
@@ -277,7 +278,7 @@ function MemoryActivityPanel({ message, children }: { message?: ChatMessage; chi
     {message?.retention && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.retention.saved ? 'save-dot' : 'failed-dot'}`} />{message.retention.saved ? 'RETAINED THIS TURN' : 'NOT RETAINED'}</div><p>{message.retention.saved ? "This interaction was sent to the customer's Hindsight bank." : message.retention.error}</p></div>}
     {message?.issueRetention && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.issueRetention.saved ? 'save-dot' : 'failed-dot'}`} />{message.issueRetention.saved ? 'ISSUE STATUS SAVED' : 'ISSUE STATUS NOT SAVED'}</div><p>{message.issueRetention.saved ? `Updated ${message.issueRetention.updatedIssues} issue record(s).` : message.issueRetention.error}</p></div>}
     {message?.feedback && <div className="retention-card"><div className="activity-label"><span className={`activity-dot ${message.feedback.saved ? 'save-dot' : 'failed-dot'}`} />{message.feedback.saved ? 'FEEDBACK RETAINED' : 'FEEDBACK NOT RETAINED'}</div><p>{message.feedback.saving ? 'Saving outcome to Hindsight...' : message.feedback.saved ? `Recorded ${message.feedback.outcome}.` : message.feedback.error}</p></div>}
-    {children}
+    {children && <div className="memory-faq-group">{children}</div>}
     <div className="privacy-note"><span>i</span><p>Each demo customer has a separate memory bank. Switching customers never shares their history.</p></div>
   </>
 }
@@ -292,7 +293,7 @@ function App() {
   const [faqLoading, setFaqLoading] = useState(false)
   const [guestMode, setGuestMode] = useState(false)
   const [guestInput, setGuestInput] = useState('')
-  const [guestMessages, setGuestMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string; image?: ValidImageAttachment }>>([])
+  const [guestMessages, setGuestMessages] = useState<Array<{ role: 'user' | 'assistant'; text: string; image?: SentImage }>>([])
   const [guestCopiedIndex, setGuestCopiedIndex] = useState<number | null>(null)
   const [guestSending, setGuestSending] = useState(false)
   const [editingMessageId, setEditingMessageId] = useState<number | null>(null)
@@ -443,9 +444,9 @@ function App() {
 
   async function sendMessage(event: FormEvent) {
     event.preventDefault()
-    const message = input.trim()
     const image = attachment
-    if (!message || !customerId || sending) return
+    const message = input.trim()
+    if ((!message && !image) || !customerId || sending) return
     const selectedId = customerId
     const pendingId = crypto.randomUUID()
     setError('')
@@ -454,13 +455,13 @@ function App() {
     setHandoffError('')
     setSending(true)
     setInput('')
-    setConversations((current) => ({ ...current, [selectedId]: [...(current[selectedId] ?? []), { pendingId, role: 'user', text: message }] }))
+    setConversations((current) => ({ ...current, [selectedId]: [...(current[selectedId] ?? []), { pendingId, role: 'user', text: message, ...(image ? { sentImage: { dataUrl: image.dataUrl, mediaType: image.mediaType } } : {}) }] }))
     try {
       const response = await fetch('/api/chat', {
         method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ message, ...(conversationIds[selectedId] ? { conversationId: conversationIds[selectedId] } : {}), ...(image ? { image: { dataUrl: image.dataUrl, mediaType: image.mediaType } } : {}) }),
       })
-      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; error?: string }
+      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean; fromEarlierTurn?: boolean }; retention?: Retention; error?: string }
       if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
       if (response.status === 503) setMemoryAlert(result.error ?? 'Customer memory is unavailable.')
       if (!response.ok) throw new Error(result.error ?? 'The support request failed.')
@@ -470,7 +471,7 @@ function App() {
         setConversationList((current) => {
           const existing = current[selectedId] ?? []
           const found = existing.find((item) => item.id === result.conversationId)
-          const entry: ConversationSummary = { id: result.conversationId!, title: conversationTitle([{ role: 'user', content: message }]), lastActivity: new Date().toISOString(), messageCount: (found?.messageCount ?? 0) + 2 }
+          const entry: ConversationSummary = { id: result.conversationId!, title: conversationTitle([{ role: 'user', content: message || 'Image attachment' }]), lastActivity: new Date().toISOString(), messageCount: (found?.messageCount ?? 0) + 2 }
           return { ...current, [selectedId]: found ? existing.map((item) => item.id === result.conversationId ? entry : item) : [...existing, entry] }
         })
       }
@@ -488,7 +489,7 @@ function App() {
     setSending(true)
     try {
       const response = await fetch('/api/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: edited, conversationId: original.conversationId, editOfMessageId: original.id }) })
-      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean }; retention?: Retention; error?: string }
+      const result = await response.json() as { answer?: string; conversationId?: string; userMessageId?: number; assistantMessageId?: number; memories?: Memory[]; recall?: RecallStatus; continuity?: ContinuityStatus; continuityIssues?: ContinuityIssue[]; issueRetention?: IssueRetention; image?: { mediaType: string; analyzed: boolean; fromEarlierTurn?: boolean }; retention?: Retention; error?: string }
       if (response.status === 401) { setCustomer(null); setError('Your sign-in session expired. Please sign in again.') }
       if (!response.ok) throw new Error(result.error ?? 'The edited request could not be submitted.')
       setConversations((current) => ({ ...current, [customerId]: [...(current[customerId] ?? []), { id: result.userMessageId, conversationId: result.conversationId, editedFromMessageId: original.id, role: 'user', text: edited }, { id: result.assistantMessageId, conversationId: result.conversationId, regenerated: true, role: 'assistant', text: result.answer ?? 'The support response was empty.', memories: result.memories ?? [], recallStatus: result.recall ?? { available: true, count: result.memories?.length ?? 0 }, continuityStatus: result.continuity ?? { available: false, count: 0 }, continuityIssues: result.continuityIssues ?? [], issueRetention: result.issueRetention, retention: result.retention ?? { saved: false, error: 'Memory status was not returned by the server.' } }] }))
@@ -507,17 +508,19 @@ function App() {
 
   async function sendGuestMessage(event: FormEvent) {
     event.preventDefault()
-    const message = guestInput.trim()
     const image = attachment
-    if (!message || guestSending) return
-    setGuestMessages((current) => [...current, { role: 'user', text: message, image }])
+    const contextImage = [...guestMessages].reverse().find((item) => item.image)?.image
+    const sentImage = image ?? contextImage
+    const message = guestInput.trim()
+    if ((!message && !sentImage) || guestSending) return
+    setGuestMessages((current) => [...current, { role: 'user', text: message, ...(sentImage ? { image: { dataUrl: sentImage.dataUrl, mediaType: sentImage.mediaType } } : {}) }])
     setGuestInput('')
     setGuestSending(true)
     setError('')
     setHandoffSummary('')
     setHandoffError('')
     try {
-      const response = await fetch('/api/guest/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, image: image ? { dataUrl: image.dataUrl, mediaType: image.mediaType } : undefined }) })
+      const response = await fetch('/api/guest/chat', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message, image: sentImage ? { dataUrl: sentImage.dataUrl, mediaType: sentImage.mediaType } : undefined }) })
       const result = await response.json() as { answer?: string; error?: string }
       if (!response.ok) throw new Error(result.error ?? 'General question could not be answered.')
       setGuestMessages((current) => [...current, { role: 'assistant', text: result.answer ?? 'No response was returned.' }])
@@ -673,13 +676,12 @@ function App() {
         <div className="guest-card">
           <div className="guest-heading"><div><span className="eyebrow">GUEST ACCESS</span><h1>General help, no account needed.</h1><p>Guest questions are not saved to customer history or memory.</p></div><div className="guest-actions"><div className="handoff-action-wrap"><button className="handoff-action" disabled={guestSending || handoffLoading || !guestMessages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{guestSending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : !guestMessages.some((message) => message.role === 'user') && <span className="handoff-hint">Send a message first to prepare a summary.</span>}</div><button className="logout-button" onClick={() => { removeAttachment(); setMemoryAlert(''); setGuestMode(false); setGuestMessages([]); setGuestCopiedIndex(null); setError(''); setHandoffSummary(''); setHandoffError('') }}>Sign in</button></div></div>
           <FaqSection query={faqQuery} onQuery={setFaqQuery} faqs={faqs} loading={faqLoading} />
-          <div className="guest-transcript" aria-live="polite">{guestMessages.map((message, index) => <article className={`guest-message ${message.role}`} key={`${index}-${message.text.slice(0, 12)}`}><strong>{message.role === 'assistant' ? 'RecallDesk' : 'You'}</strong><div>{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : message.text}</div>{message.role === 'user' && message.image && <div className="message-badge">Image attached</div>}{message.role === 'assistant' && <div className="message-actions"><SpeechControl text={message.text} /><IconButton label={guestCopiedIndex === index ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={guestCopiedIndex === index} onClick={() => void copyGuestAnswer(index, message.text)}>{guestCopiedIndex === index ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton></div>}</article>)}{guestSending && <p className="faq-empty">Preparing a general answer...</p>}</div>
+          <div className="guest-transcript" aria-live="polite">{guestMessages.map((message, index) => <article className={`guest-message ${message.role}`} key={`${index}-${message.text.slice(0, 12)}`}><strong>{message.role === 'assistant' ? 'RecallDesk' : 'You'}</strong><div>{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : <>{message.image && <img className="message-image" src={message.image.dataUrl} alt="Attached image" />}{message.text}</>}</div>{message.role === 'assistant' && <div className="message-actions"><SpeechControl text={message.text} /><IconButton label={guestCopiedIndex === index ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={guestCopiedIndex === index} onClick={() => void copyGuestAnswer(index, message.text)}>{guestCopiedIndex === index ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton></div>}</article>)}{guestSending && <p className="faq-empty">Preparing a general answer...</p>}</div>
           <HandoffPanel summary={handoffSummary} loading={handoffLoading} error={handoffError} copied={handoffCopied} onCopy={() => void copyPreparedSummary()} onClose={() => { setHandoffSummary(''); setHandoffError('') }} />
           {error && <div className="inline-error" role="alert">{error}</div>}
           <form className="composer auth-composer guest-composer" onSubmit={(event) => void sendGuestMessage(event)}>
             <input ref={imageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="visually-hidden" aria-label="Choose an image attachment" onChange={(event) => void attachImage(event)} />
-            {attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}
-            <div className="composer-row"><input value={guestInput} onChange={(event) => setGuestInput(event.target.value)} placeholder="Ask a general support question..." aria-label="Guest question" disabled={guestSending} /><IconButton label="Attach image" className="attach-button" disabled={guestSending} onClick={() => imageInputRef.current?.click()}><Paperclip size={16} aria-hidden="true" /></IconButton><VoiceInput guest disabled={guestSending} onTranscript={setGuestInput} /><button type="submit" className="send-button" disabled={guestSending || !guestInput.trim()} aria-label="Send guest question" title="Send guest question"><Send size={16} aria-hidden="true" /></button></div>
+            <div className="composer-row">{attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}<input value={guestInput} onChange={(event) => setGuestInput(event.target.value)} placeholder="Ask a general support question..." aria-label="Guest question" disabled={guestSending} /><IconButton label="Attach image" className="attach-button" disabled={guestSending} onClick={() => imageInputRef.current?.click()}><ImageIcon size={16} aria-hidden="true" /></IconButton><VoiceInput guest disabled={guestSending} onTranscript={setGuestInput} /><button type="submit" className="send-button" disabled={guestSending || (!guestInput.trim() && !attachment)} aria-label="Send guest question" title="Send guest question"><Send size={16} aria-hidden="true" /></button></div>
           </form>
           <p className="guest-signin-note">Sign in for personalized answers based on your private customer history.</p>
         </div>
@@ -696,11 +698,12 @@ function App() {
         <div className="chat-column">
           <div className="page-heading"><div><span className="eyebrow">CUSTOMER SUPPORT</span><h1>Good support remembers.</h1><p>Every conversation gets more useful with customer history.</p></div></div>
           <section className="chat-card" aria-label="Customer support conversation">
-            <div className="chat-card-header"><div className="avatar">{selectedCustomer?.name.slice(0, 1) ?? '-'}</div><div><strong>{selectedCustomer?.name ?? 'Connecting...'}</strong><span>Customer conversation</span></div><div className="handoff-action-wrap"><button className="handoff-action" disabled={sending || loadingHistory || handoffLoading || !conversationIds[customerId] || !messages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{sending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : loadingHistory ? <span className="handoff-hint">Loading conversation history…</span> : !messages.some((message) => message.role === 'user') ? <span className="handoff-hint">Send a message first to prepare a summary.</span> : !conversationIds[customerId] && <span className="handoff-hint">Wait until the conversation is saved.</span>}</div><div className="header-menu-wrap"><IconButton label="More conversation actions" className="header-icon-button" aria-expanded={activeMenuOpen} onClick={() => setActiveMenuOpen((open) => !open)}><MoreHorizontal size={17} aria-hidden="true" /></IconButton>{activeMenuOpen && <div className="action-menu header-menu" role="menu"><button type="button" role="menuitem" disabled={sending || loadingHistory || managingConversation || !activeConversationId || messages.length === 0} onClick={() => { setActiveMenuOpen(false); setConfirmation({ kind: 'clear', title: 'Clear this conversation?', description: 'All messages in the currently selected conversation will be removed. Saved customer memories are not deleted, and other conversations stay unchanged.', confirmLabel: 'Clear chat' }) }}><Trash2 size={14} aria-hidden="true" /> Clear conversation</button></div>}</div><span className="secure-label">PRIVATE MEMORY</span></div>
+            <div className="chat-card-header"><div className="avatar">{selectedCustomer?.name.slice(0, 1) ?? '-'}</div><div><strong>{selectedCustomer?.name ?? 'Connecting...'}</strong><span>Customer conversation</span></div><div className="handoff-action-wrap"><button className="handoff-action" disabled={sending || loadingHistory || handoffLoading || !conversationIds[customerId] || !messages.some((message) => message.role === 'user')} onClick={() => void prepareHandoffSummary()}>{handoffLoading ? 'Preparing…' : 'Prepare Handoff Summary'}</button>{sending ? <span className="handoff-hint">Wait for the current reply to finish.</span> : loadingHistory ? <span className="handoff-hint">Loading conversation history…</span> : !messages.some((message) => message.role === 'user') ? <span className="handoff-hint">Send a message first to prepare a summary.</span> : !conversationIds[customerId] && <span className="handoff-hint">Wait until the conversation is saved.</span>}</div><div className="header-menu-wrap"><IconButton label="More conversation actions" className="header-icon-button" aria-expanded={activeMenuOpen} onClick={() => setActiveMenuOpen((open) => !open)}><MoreHorizontal size={17} aria-hidden="true" /></IconButton>{activeMenuOpen && <div className="action-menu header-menu" role="menu"><button type="button" role="menuitem" disabled={sending || loadingHistory || managingConversation || !activeConversationId || messages.length === 0} onClick={() => { setActiveMenuOpen(false); setConfirmation({ kind: 'clear', title: 'Clear this conversation?', description: 'All messages in the currently selected conversation will be removed. Saved customer memories are not deleted, and other conversations stay unchanged.', confirmLabel: 'Clear chat' }) }}><Trash2 size={14} aria-hidden="true" /> Clear conversation</button></div>}</div></div>
             <details className="history-panel">
               <summary>Conversation history <span className="history-count">{conversationsForCustomer.length}</span></summary>
               {loadingHistory ? <p className="history-empty">Loading conversations…</p> : conversationsForCustomer.length ? <>
                 <ul className="history-list">{conversationsForCustomer.map((item) => <li key={item.id} className={item.id === activeConversationId ? 'active' : ''}>
+                  <IconButton label={`Delete conversation: ${item.title}`} className="history-delete" disabled={sending || managingConversation} onClick={() => { setHistoryMenuId(null); setConfirmation({ kind: 'delete', title: 'Delete this conversation?', description: 'This conversation and its messages will be removed. Saved customer memories are not deleted, and other conversations stay unchanged.', confirmLabel: 'Delete', conversationId: item.id }) }}><Trash2 size={14} aria-hidden="true" /></IconButton>
                   <button type="button" className="history-select" disabled={sending || managingConversation} onClick={() => selectConversation(item.id)}>
                     <span className="history-preview">{item.title}</span>
                     <span className="history-meta">{item.messageCount} messages{formatActivity(item.lastActivity) ? ` · ${formatActivity(item.lastActivity)}` : ''}</span>
@@ -715,18 +718,20 @@ function App() {
             </details>
             <div className="message-list" aria-live="polite" ref={messageListRef}>
               {loadingHistory && <div className="empty-state">Loading saved conversations...</div>}
-              {!loadingHistory && messages.length === 0 && <div className="empty-state"><div className="empty-icon">+</div><strong>Start a conversation</strong><span>Try "My order is delayed. What can you do?"</span></div>}
+              {!loadingHistory && messages.length === 0 && <div className="empty-state"><div className="empty-icon"><MessageCircle size={26} aria-hidden="true" /></div><strong>Start a conversation</strong><span>Try "My order is delayed. What can you do?"</span></div>}
               {visibleEntries.map(({ message, index }) => <article className={`message-row ${message.role}`} key={message.id ?? message.pendingId ?? `${index}-${message.text.slice(0, 12)}`}>
                 {message.role === 'assistant' && <div className="assistant-avatar">R</div>}
-                <div className="message-content">{message.role === 'user' && editingMessageId === message.id ? <div className="edit-prompt"><textarea value={editDraft} onChange={(event) => setEditDraft(event.target.value)} aria-label="Edit your previous prompt" /><div><button disabled={sending || !editDraft.trim()} onClick={() => void resubmitEditedPrompt(index)}>Resubmit edited prompt</button><button disabled={sending} onClick={() => setEditingMessageId(null)}>Cancel</button></div></div> : <div className="bubble">{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : message.text}</div>}
+                <div className="message-content">{message.role === 'user' && editingMessageId === message.id ? <div className="edit-prompt"><textarea value={editDraft} onChange={(event) => setEditDraft(event.target.value)} aria-label="Edit your previous prompt" /><div><button disabled={sending || !editDraft.trim()} onClick={() => void resubmitEditedPrompt(index)}>Resubmit edited prompt</button><button disabled={sending} onClick={() => setEditingMessageId(null)}>Cancel</button></div></div> : <div className="bubble">{message.role === 'assistant' ? <ReactMarkdown>{message.text}</ReactMarkdown> : <>{message.sentImage && <img className="message-image" src={message.sentImage.dataUrl} alt="Attached image" />}{message.text}</>}</div>}
                   {message.role === 'user' && message.editedFromMessageId && <div className="message-badge">Edited and resubmitted</div>}
                   {message.role === 'user' && message.id && !message.pendingId && editingMessageId !== message.id && <IconButton label="Edit prompt" className="edit-button" disabled={sending} onClick={() => { setEditingMessageId(message.id!); setEditDraft(message.text) }}><Pencil size={14} aria-hidden="true" /></IconButton>}
                   {message.role === 'assistant' && message.regenerated && <div className="message-badge">Regenerated response</div>}
-                  {message.role === 'assistant' && message.image?.analyzed && <div className="message-badge">Image attachment reviewed</div>}
-                  {message.role === 'assistant' && <div className="message-actions"><SpeechControl text={message.text} />{message.id && <IconButton label={copiedMessageId === message.id ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={copiedMessageId === message.id} onClick={() => void copyAnswer(message)}>{copiedMessageId === message.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton>}</div>}
-                  {message.role === 'assistant' && message.retention && <div className={`save-status ${message.retention.saved ? 'saved' : 'not-saved'}`}><span>{message.retention.saved ? <Check size={11} aria-hidden="true" /> : '!'}</span>{message.retention.saved ? 'Saved to customer memory' : message.retention.error}</div>}
-                  {message.role === 'assistant' && !message.feedback && <div className="outcome-actions"><span>Was this helpful?</span><IconButton label="This response worked" disabled={sending} onClick={() => void recordFeedback(index, 'solution_worked')}><ThumbsUp size={14} aria-hidden="true" /></IconButton><IconButton label="This response did not solve the issue" disabled={sending} onClick={() => void recordFeedback(index, 'solution_failed')}><ThumbsDown size={14} aria-hidden="true" /></IconButton></div>}
-                  {message.role === 'assistant' && message.feedback && <div className={`save-status ${message.feedback.saved ? 'saved' : 'not-saved'}`}>{message.feedback.saving ? 'Saving feedback to customer memory...' : message.feedback.saved ? `Feedback saved: ${message.feedback.outcome === 'solution_failed' ? 'solution failed' : 'solution worked'}` : message.feedback.error}</div>}
+                  {message.role === 'assistant' && message.image?.analyzed && <div className="message-badge">{message.image.fromEarlierTurn ? 'Earlier image context reviewed' : 'Image attachment reviewed'}</div>}
+                  {message.role === 'assistant' && <div className="message-controls">
+                    <div className="message-actions"><SpeechControl text={message.text} />{message.id && <IconButton label={copiedMessageId === message.id ? 'Answer copied' : 'Copy answer'} className="copy-button" aria-pressed={copiedMessageId === message.id} onClick={() => void copyAnswer(message)}>{copiedMessageId === message.id ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}</IconButton>}</div>
+                    {message.retention && <div className={`save-status ${message.retention.saved ? 'saved' : 'not-saved'}`}><span>{message.retention.saved ? <Check size={11} aria-hidden="true" /> : '!'}</span>{message.retention.saved ? 'Saved to customer memory' : message.retention.error}</div>}
+                    {!message.feedback && <div className="outcome-actions"><span>Was this helpful?</span><IconButton label="This response worked" disabled={sending} onClick={() => void recordFeedback(index, 'solution_worked')}><ThumbsUp size={14} aria-hidden="true" /></IconButton><IconButton label="This response did not solve the issue" disabled={sending} onClick={() => void recordFeedback(index, 'solution_failed')}><ThumbsDown size={14} aria-hidden="true" /></IconButton></div>}
+                    {message.feedback && <div className={`save-status ${message.feedback.saved ? 'saved' : 'not-saved'}`}>{message.feedback.saving ? 'Saving feedback to customer memory...' : message.feedback.saved ? `Feedback saved: ${message.feedback.outcome === 'solution_failed' ? 'solution failed' : 'solution worked'}` : message.feedback.error}</div>}
+                  </div>}
                 </div>
               </article>)}
               {sending && <div className="thinking"><span className="assistant-avatar">R</span><span className="typing"><i /><i /><i /></span><span>Checking customer history...</span></div>}
@@ -735,8 +740,7 @@ function App() {
             {error && <div className="inline-error" role="alert">{error}</div>}
             <form className="composer auth-composer" onSubmit={(event) => void sendMessage(event)}>
               <input ref={imageInputRef} type="file" accept="image/jpeg,image/png,image/webp" className="visually-hidden" aria-label="Choose an image attachment" onChange={(event) => void attachImage(event)} />
-              {attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}
-              <div className="composer-row"><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell us what's going on..." aria-label="Your message" disabled={sending || loadingHistory} /><IconButton label="Attach image" className="attach-button" disabled={sending || loadingHistory} onClick={() => imageInputRef.current?.click()}><Paperclip size={16} aria-hidden="true" /></IconButton><VoiceInput guest={false} disabled={sending || loadingHistory} onTranscript={setInput} /><button type="submit" className="send-button" disabled={sending || loadingHistory || !input.trim()} aria-label="Send message" title="Send message"><Send size={16} aria-hidden="true" /></button></div>
+              <div className="composer-row">{attachment && <div className="attachment-preview"><img src={attachment.previewUrl} alt="Selected attachment preview" /><span>Image ready to send</span><IconButton label="Remove attachment" onClick={removeAttachment}><X size={14} aria-hidden="true" /></IconButton></div>}<input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell us what's going on..." aria-label="Your message" disabled={sending || loadingHistory} /><IconButton label="Attach image" className="attach-button" disabled={sending || loadingHistory} onClick={() => imageInputRef.current?.click()}><ImageIcon size={16} aria-hidden="true" /></IconButton><VoiceInput guest={false} disabled={sending || loadingHistory} onTranscript={setInput} /><button type="submit" className="send-button" disabled={sending || loadingHistory || (!input.trim() && !attachment)} aria-label="Send message" title="Send message"><Send size={16} aria-hidden="true" /></button></div>
             </form>
             <div className="composer-footnote">Responses are informed by this customer's saved support history.</div>
           </section>

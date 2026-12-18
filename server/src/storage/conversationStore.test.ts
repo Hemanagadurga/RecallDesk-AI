@@ -39,6 +39,22 @@ test("conversations survive reopening the SQLite database and stay customer-scop
   }
 });
 
+test("conversation images persist, stay customer-scoped, and clear with their messages", () => {
+  const store = createConversationStore(":memory:");
+  const image = { dataUrl: "data:image/png;base64,iVBORw0KGgo=", mediaType: "image/png" as const };
+  const first = store.appendExchange("alice", undefined, "What is this?", "A photo answer.", undefined, image);
+  const second = store.appendExchange("alice", undefined, "Another issue", "Another answer.");
+
+  assert.deepEqual(store.getLatestConversationImage("alice", first.conversationId), image);
+  assert.equal(store.getLatestConversationImage("alice", second.conversationId), null);
+  assert.equal(store.getLatestConversationImage("jordan", first.conversationId), null);
+  assert.doesNotMatch(JSON.stringify(store.listConversations("alice")), /data:image|iVBORw0KGgo/);
+
+  assert.equal(store.clearConversation("alice", first.conversationId), true);
+  assert.equal(store.getLatestConversationImage("alice", first.conversationId), null);
+  store.close();
+});
+
 test("deleting one conversation removes only its messages and never another customer's history", () => {
   const store = createConversationStore(":memory:");
   const aliceFirst = store.appendExchange("alice", undefined, "Alice first issue", "Alice first answer");

@@ -17,6 +17,11 @@ const testAuth = {
 const authenticatedFetchCookies = new Map<string, string>();
 const testOrigin = testAuth.appOrigin;
 
+function testImage() {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  return { dataUrl: `data:image/png;base64,${signature.toString("base64")}`, mediaType: "image/png" as const };
+}
+
 function createTestApp(dependencies: Parameters<typeof createApp>[0]) {
   return createApp({ ...dependencies!, auth: testAuth });
 }
@@ -433,6 +438,158 @@ test("guest chat calls only the guest generator and never recall, retain, or per
   }, null);
 });
 
+test("authenticated image chat forwards a valid image without leaking raw data to Hindsight or history", async () => {
+  const store = createConversationStore(":memory:");
+  let seenImage: { dataUrl?: string; mediaType?: string } | undefined;
+  let retained = "";
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(_message, _memories, _language, _issues, _knowledge, image) { seenImage = image; return "I can see a cracked corner."; },
+    async retain(_customerId, content) { retained = content; },
+    store,
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const response = await apiFetch(`${base}/api/chat`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "What is damaged?", image }),
+    });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { answer: string; conversationId: string; image?: { mediaType: string; analyzed: boolean; fromEarlierTurn?: boolean } };
+    assert.equal(result.answer, "I can see a cracked corner.");
+    assert.deepEqual(result.image, { mediaType: "image/png", analyzed: true, fromEarlierTurn: false });
+    assert.deepEqual(seenImage, image);
+    assert.match(retained, /Raw image data was not retained/);
+    assert.doesNotMatch(retained, /data:image|iVBORw0KGgo/);
+    assert.deepEqual(store.getLatestConversationImage("alice", result.conversationId), image);
+    const history = await apiFetch(`${base}/api/customers/alice/conversations`).then((item) => item.json()) as unknown;
+    assert.doesNotMatch(JSON.stringify(history), /data:image|iVBORw0KGgo/);
+  });
+});
+
+test("image-only chat uses an internal instruction without saving it as a user message", async () => {
+  const store = createConversationStore(":memory:");
+  let seenMessage = "";
+  let seenImage: { dataUrl?: string } | undefined;
+  let seenProductContext: string | undefined;
+  let retained = "";
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(message, _memories, _language, _issues, _knowledge, image, productContext) { seenMessage = message; seenImage = image; seenProductContext = productContext; return "The image shows a damaged corner."; },
+    async retain(_customerId, content) { retained = content; },
+    store,
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ image }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { conversationId: string; productDiscovery?: unknown };
+    assert.match(seenMessage, /attached an image without writing a question/i);
+    assert.deepEqual(seenImage, image);
+    assert.equal(seenProductContext, undefined);
+    assert.equal(result.productDiscovery, undefined);
+    assert.doesNotMatch(retained, /attached an image without writing a question/i);
+    const history = await apiFetch(`${base}/api/customers/alice/conversations`).then((item) => item.json()) as { conversations: Array<{ id: string; messages: Array<{ role: string; content: string }> }> };
+    const userMessages = history.conversations.find((item) => item.id === result.conversationId)?.messages.filter((item) => item.role === "user") ?? [];
+    assert.equal(userMessages.length, 1);
+    assert.equal(userMessages[0].content, "");
+  });
+});
+
+test("follow-up in an image conversation replays the stored image without a new upload", async () => {
+  const store = createConversationStore(":memory:");
+  const seenImages: Array<{ dataUrl?: string } | undefined> = [];
+  const seenProductContexts: Array<string | undefined> = [];
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate(_message, _memories, _language, _issues, _knowledge, image, productContext) { seenImages.push(image); seenProductContexts.push(productContext); return "Visual answer."; },
+    async retain() {},
+    store,
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const first = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "What do you see?", image }) });
+    const firstResult = await first.json() as { conversationId: string };
+    const followUp = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Is the corner chipped?", conversationId: firstResult.conversationId }) });
+    assert.equal(followUp.status, 200);
+    const followUpResult = await followUp.json() as { image?: { mediaType: string; analyzed: boolean; fromEarlierTurn?: boolean }; productDiscovery?: unknown };
+    assert.deepEqual(followUpResult.image, { mediaType: "image/png", analyzed: true, fromEarlierTurn: true });
+    assert.deepEqual(seenImages[1], image);
+    assert.equal(followUpResult.productDiscovery, undefined);
+    const fresh = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Only text this time" }) });
+    assert.equal(fresh.status, 200);
+    const freshResult = await fresh.json() as { image?: unknown; productDiscovery?: unknown };
+    assert.equal(freshResult.image, undefined);
+    assert.equal(freshResult.productDiscovery, undefined);
+    assert.equal(seenImages[2], undefined);
+    assert.deepEqual(seenProductContexts, [undefined, undefined, undefined]);
+  });
+});
+
+test("invalid image attachments are rejected with clear errors and never reach generation", async () => {
+  const app = createTestApp({
+    async recall() { return []; },
+    async generate() { throw new Error("invalid image must not reach generation"); },
+    async retain() { throw new Error("invalid image must not be retained"); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const cases = [
+      { message: "Look", image: { ...image, mediaType: "image/gif" } },
+      { message: "Look", image: { ...image, dataUrl: "data:image/png;base64,not-base64" } },
+      { message: "Look", image: { ...image, dataUrl: "data:image/jpeg;base64," + image.dataUrl.split(",")[1] } },
+    ];
+    for (const body of cases) {
+      const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(response.status, 400);
+      assert.match(((await response.json()) as { error: string }).error, /image/i);
+    }
+  });
+});
+
+test("guest image chat forwards the image to the guest model without memory or persistence", async () => {
+  const store = createConversationStore(":memory:");
+  let seenImage: { dataUrl?: string } | undefined;
+  const app = createTestApp({
+    async recall() { throw new Error("guest must not recall"); },
+    async generate() { throw new Error("guest must not use authenticated generation"); },
+    async generateGuest(_message, _language, _knowledge, image) { seenImage = image; return "I can see a label."; },
+    async retain() { throw new Error("guest must not retain"); },
+    store,
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const response = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "What does the label say?", image }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { answer: string; image?: { mediaType: string; analyzed: boolean } };
+    assert.equal(result.answer, "I can see a label.");
+    assert.deepEqual(result.image, { mediaType: "image/png", analyzed: true });
+    assert.deepEqual(seenImage, image);
+    assert.deepEqual(store.listConversations("alice"), []);
+  }, null);
+});
+
+test("guest image-only chat sends an internal instruction and no user-authored text", async () => {
+  let seenMessage = "";
+  let seenImage: { dataUrl?: string } | undefined;
+  const app = createTestApp({
+    async recall() { throw new Error("guest must not recall"); },
+    async generate() { throw new Error("guest must not use authenticated generation"); },
+    async generateGuest(message, _language, _knowledge, image) { seenMessage = message; seenImage = image; return "I can see a damaged corner."; },
+    async retain() { throw new Error("guest must not retain"); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const image = testImage();
+    const response = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ image }) });
+    assert.equal(response.status, 200);
+    assert.match(seenMessage, /attached an image without writing a question/i);
+    assert.deepEqual(seenImage, image);
+  }, null);
+});
+
 test("authenticated chat forwards selected language and edited prompts append a linked regeneration", async () => {
   const store = createConversationStore(":memory:");
   let seenLanguage: string | undefined;
@@ -721,6 +878,89 @@ test("authenticated customer deletes only their own conversation without touchin
     assert.equal(store.listConversations("jordan")[0].messages[0].content, "Jordan private issue");
     assert.equal(memoryCalls, 0);
   });
+});
+
+test("authenticated chat returns demo business catalogue matches and explicit external not-configured status", async () => {
+  let receivedProductContext = "";
+  const app = createTestApp({
+    ...workingDependencies(),
+    async generate(message: string, _memories: Array<{ text: string; type: string }>, _language: unknown, _issues: unknown, _knowledge: unknown, _image: unknown, productContext?: string) {
+      receivedProductContext = productContext ?? "";
+      assert.match(message, /earbuds under \$60/i);
+      return "From the Demo Business Catalogue: RecallDesk Wireless Earbuds are USD 49.99 and in stock.";
+    },
+    async retain() {},
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "Show me earbuds under $60" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { answer: string; retention: { saved: boolean }; productDiscovery: { business: { source: string; notice: string; matches: Array<{ name: string; price: number }> }; external: { configured: boolean; status: string; source: string; message: string } } };
+    assert.equal(result.retention.saved, true);
+    assert.equal(result.productDiscovery.business.source, "Demo Business Catalogue");
+    assert.match(result.productDiscovery.business.notice, /not actual customer inventory/i);
+    assert.equal(result.productDiscovery.business.matches.length, 1);
+    assert.equal(result.productDiscovery.business.matches[0]?.name, "RecallDesk Wireless Earbuds");
+    assert.equal(result.productDiscovery.business.matches[0]?.price, 49.99);
+    assert.deepEqual(result.productDiscovery.external, { source: "External Demo Source (DummyJSON)", configured: false, status: "not_configured", message: "External online product search is not configured in Batch 1. No external products were searched or fabricated." });
+    assert.match(receivedProductContext, /Demo Business Catalogue/);
+    assert.match(receivedProductContext, /RecallDesk Wireless Earbuds/);
+    assert.doesNotMatch(receivedProductContext, /USB-C Charger|Laptop Sleeve/);
+    assert.match(receivedProductContext, /not_configured/);
+  });
+});
+
+test("ordinary support conversation does not run product discovery or inject product context", async () => {
+  let receivedProductContext: string | undefined;
+  const app = createTestApp({
+    ...workingDependencies(),
+    async generate(message: string, _memories: Array<{ text: string; type: string }>, _language: unknown, _issues: unknown, _knowledge: unknown, _image: unknown, productContext?: string) {
+      receivedProductContext = productContext;
+      assert.match(message, /order is delayed/i);
+      return "I cannot check tracking for you.";
+    },
+    async retain() {},
+  });
+  await withServer(app, async (base) => {
+    const response = await apiFetch(`${base}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ customerId: "alice", message: "My order is delayed" }) });
+    assert.equal(response.status, 200);
+    const result = await response.json() as { productDiscovery?: unknown };
+    assert.equal(result.productDiscovery, undefined);
+    assert.equal(receivedProductContext, undefined);
+  });
+});
+
+test("guest chat returns demo product discovery only for product requests", async () => {
+  let receivedProductContext = "";
+  const app = createTestApp({
+    async recall() { throw new Error("guest must not recall"); },
+    async generate() { throw new Error("guest must not use authenticated generation"); },
+    async generateGuest(_message: string, _language: unknown, _knowledge: unknown, _image: unknown, productContext?: string) {
+      receivedProductContext = productContext ?? "";
+      return "Demo earbuds are testing data only.";
+    },
+    async retain() { throw new Error("guest must not retain"); },
+    store: createConversationStore(":memory:"),
+  });
+  await withServer(app, async (base) => {
+    const productResponse = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "Show me earbuds under $60" }) });
+    assert.equal(productResponse.status, 200);
+    const productResult = await productResponse.json() as { productDiscovery?: { business: { source: string; matches: Array<{ name: string }> }; external: { status: string } } };
+    assert.ok(productResult.productDiscovery);
+    assert.equal(productResult.productDiscovery.business.source, "Demo Business Catalogue");
+    assert.equal(productResult.productDiscovery.business.matches.length, 1);
+    assert.equal(productResult.productDiscovery.business.matches[0]?.name, "RecallDesk Wireless Earbuds");
+    assert.equal(productResult.productDiscovery.external.status, "not_configured");
+    assert.match(receivedProductContext, /Business catalogue source: Demo Business Catalogue/);
+    assert.match(receivedProductContext, /not actual customer inventory/i);
+    assert.match(receivedProductContext, /RecallDesk Wireless Earbuds/);
+
+    receivedProductContext = "";
+    const ordinaryResponse = await apiFetch(`${base}/api/guest/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ message: "My order is delayed" }) });
+    assert.equal(ordinaryResponse.status, 200);
+    const ordinaryResult = await ordinaryResponse.json() as { productDiscovery?: unknown };
+    assert.equal(ordinaryResult.productDiscovery, undefined);
+    assert.equal(receivedProductContext, "");
+  }, null);
 });
 
 test("clearing the current conversation keeps it selected, removes only its messages, and leaves Hindsight untouched", async () => {

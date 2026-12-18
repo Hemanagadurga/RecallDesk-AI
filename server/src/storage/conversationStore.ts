@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 
+export type StoredImage = { dataUrl: string; mediaType: "image/jpeg" | "image/png" | "image/webp" };
 export type StoredMessage = { id: number; role: "user" | "assistant"; content: string; createdAt: string; editedFromMessageId?: number };
 export type StoredConversation = { id: string; createdAt: string; updatedAt: string; messages: StoredMessage[] };
 export type AppendedExchange = { conversationId: string; userMessageId: number; assistantMessageId: number };
@@ -14,7 +15,8 @@ export class ConversationNotFoundError extends Error {
 }
 
 export interface ConversationStore {
-  appendExchange(customerId: string, conversationId: string | undefined, userMessage: string, assistantMessage: string, editedFromMessageId?: number): AppendedExchange;
+  appendExchange(customerId: string, conversationId: string | undefined, userMessage: string, assistantMessage: string, editedFromMessageId?: number, image?: StoredImage): AppendedExchange;
+  getLatestConversationImage(customerId: string, conversationId: string): StoredImage | null;
   listConversations(customerId: string): StoredConversation[];
   getAssistantMessage(customerId: string, conversationId: string, messageId: number): string | null;
   deleteConversation(customerId: string, conversationId: string): boolean;
@@ -62,6 +64,12 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
   if (!messageColumns.some((column) => column.name === "edited_from_message_id")) {
     database.exec("ALTER TABLE messages ADD COLUMN edited_from_message_id INTEGER REFERENCES messages(id)");
   }
+  if (!messageColumns.some((column) => column.name === "image_data_url")) {
+    database.exec("ALTER TABLE messages ADD COLUMN image_data_url TEXT");
+  }
+  if (!messageColumns.some((column) => column.name === "image_media_type")) {
+    database.exec("ALTER TABLE messages ADD COLUMN image_media_type TEXT");
+  }
 
   const getOwner = database.prepare("SELECT customer_id FROM conversations WHERE id = ?");
   const mutateOwnedConversation = (customerId: string, conversationId: string, mutation: (id: string) => void) => {
@@ -85,10 +93,10 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
     database.prepare("DELETE FROM messages WHERE conversation_id = ?").run(conversationId);
   };
   const createConversation = database.prepare("INSERT INTO conversations (id, customer_id, created_at, updated_at) VALUES (?, ?, ?, ?)");
-  const insertMessage = database.prepare("INSERT INTO messages (conversation_id, role, content, created_at, edited_from_message_id) VALUES (?, ?, ?, ?, ?)");
+  const insertMessage = database.prepare("INSERT INTO messages (conversation_id, role, content, created_at, edited_from_message_id, image_data_url, image_media_type) VALUES (?, ?, ?, ?, ?, ?, ?)");
   const updateConversation = database.prepare("UPDATE conversations SET updated_at = ? WHERE id = ?");
   const hasOwnedUserMessage = (customerId: string, conversationId: string, messageId: number) => Boolean(database.prepare(`SELECT 1 FROM messages INNER JOIN conversations ON conversations.id = messages.conversation_id WHERE conversations.customer_id = ? AND conversations.id = ? AND messages.id = ? AND messages.role = 'user'`).get(customerId, conversationId, messageId));
-  const writeExchange = (customerId: string, conversationId: string | undefined, userMessage: string, assistantMessage: string, editedFromMessageId?: number) => {
+  const writeExchange = (customerId: string, conversationId: string | undefined, userMessage: string, assistantMessage: string, editedFromMessageId?: number, image?: StoredImage) => {
     database.exec("BEGIN IMMEDIATE");
     try {
     const now = new Date().toISOString();
@@ -101,8 +109,8 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
       createConversation.run(id, customerId, now, now);
     }
     if (editedFromMessageId !== undefined && (!conversationId || !hasOwnedUserMessage(customerId, id, editedFromMessageId))) throw new ConversationNotFoundError();
-    const userResult = insertMessage.run(id, "user", userMessage, now, editedFromMessageId ?? null);
-    const assistantResult = insertMessage.run(id, "assistant", assistantMessage, now, null);
+    const userResult = insertMessage.run(id, "user", userMessage, now, editedFromMessageId ?? null, image?.dataUrl ?? null, image?.mediaType ?? null);
+    const assistantResult = insertMessage.run(id, "assistant", assistantMessage, now, null, null, null);
     database.exec("COMMIT");
     return {
       conversationId: id,
@@ -116,7 +124,22 @@ export function createConversationStore(databasePath = resolve(fileURLToPath(new
   };
 
   return {
-    appendExchange: (customerId, conversationId, userMessage, assistantMessage, editedFromMessageId) => writeExchange(customerId, conversationId, userMessage, assistantMessage, editedFromMessageId),
+    appendExchange: (customerId, conversationId, userMessage, assistantMessage, editedFromMessageId, image) => writeExchange(customerId, conversationId, userMessage, assistantMessage, editedFromMessageId, image),
+    getLatestConversationImage(customerId, conversationId) {
+      const row = database.prepare(`
+        SELECT messages.image_data_url AS dataUrl, messages.image_media_type AS mediaType
+        FROM messages
+        INNER JOIN conversations ON conversations.id = messages.conversation_id
+        WHERE conversations.customer_id = ?
+          AND conversations.id = ?
+          AND messages.role = 'user'
+          AND messages.image_data_url IS NOT NULL
+          AND messages.image_media_type IS NOT NULL
+        ORDER BY messages.id DESC
+        LIMIT 1
+      `).get(customerId, conversationId) as StoredImage | undefined;
+      return row ? { dataUrl: row.dataUrl, mediaType: row.mediaType } : null;
+    },
     listConversations(customerId) {
       const rows = database.prepare("SELECT id, created_at, updated_at FROM conversations WHERE customer_id = ? ORDER BY updated_at ASC, created_at ASC").all(customerId) as Array<{ id: string; created_at: string; updated_at: string }>;
       const readMessages = database.prepare("SELECT id, role, content, created_at, edited_from_message_id FROM messages WHERE conversation_id = ? ORDER BY id ASC");

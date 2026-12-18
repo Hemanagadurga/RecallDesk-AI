@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Groq from "groq-sdk";
 import { generateGuestDraft, generateHandoffSummary, generateSupportDraft, transcribeCustomerAudio, UncertainTranscriptionLanguageError } from "./groq.js";
+import { env } from "../config/env.js";
 
 test("Groq receives recalled historical context and returns generated text", async () => {
   let request: unknown;
@@ -19,6 +20,59 @@ test("Groq receives recalled historical context and returns generated text", asy
   const answer = await generateSupportDraft("It failed again", [{ type: "experience", text: "Replacement failed last time." }], "English", client);
   assert.equal(answer, "I will avoid that failed replacement.");
   assert.match(JSON.stringify(request), /Replacement failed last time/);
+});
+
+test("Groq product context is identified as Demo Business Catalogue testing data", async () => {
+  let request: unknown;
+  const client = {
+    chat: {
+      completions: {
+        async create(input: unknown) {
+          request = input;
+          return { choices: [{ message: { content: "Demo earbuds are testing data only." } }] };
+        },
+      },
+    },
+  } as Groq;
+  const productContext = `Business catalogue source: Demo Business Catalogue
+Business catalogue notice: Demo products for RecallDesk testing only. Not actual customer inventory.
+Business catalogue matches:
+- name: RecallDesk Wireless Earbuds
+  price: USD 49.99
+  availability: in_stock
+External source status: not_configured`;
+  const answer = await generateSupportDraft("Show me earbuds under $60", [], "English", client, [], [], undefined, productContext);
+  assert.equal(answer, "Demo earbuds are testing data only.");
+  const prompt = JSON.stringify(request);
+  assert.match(prompt, /Demo Business Catalogue testing data/);
+  assert.match(prompt, /not actual customer inventory/);
+  assert.match(prompt, /RecallDesk Wireless Earbuds/);
+  assert.doesNotMatch(prompt, /real catalogue data/);
+  assert.equal((prompt.match(/If product discovery context is provided/g) ?? []).length, 1);
+});
+
+test("image requests use the configured vision model and send real image content", async () => {
+  let request: { model?: string; messages: Array<{ content: unknown }> } | undefined;
+  const client = {
+    chat: { completions: { async create(input: typeof request) { request = input; return { choices: [{ message: { content: "I can see a cracked screen." } }] }; } } },
+  } as unknown as Groq;
+  const image = { dataUrl: "data:image/png;base64,iVBORw0KGgo=", mediaType: "image/png" as const };
+  const answer = await generateSupportDraft("What is damaged?", [], "English", client, [], [], image);
+  assert.equal(answer, "I can see a cracked screen.");
+  assert.equal(request?.model, env.GROQ_VISION_MODEL);
+  const content = request?.messages[1]?.content as Array<{ type: string; text?: string; image_url?: { url: string } }>;
+  assert.equal(content[0].type, "text");
+  assert.match(content[0].text ?? "", /Attached image context/);
+  assert.deepEqual(content[1], { type: "image_url", image_url: { url: image.dataUrl } });
+});
+
+test("text-only requests keep using the configured text model", async () => {
+  let model: string | undefined;
+  const client = {
+    chat: { completions: { async create(input: { model?: string }) { model = input.model; return { choices: [{ message: { content: "Text answer." } }] }; } } },
+  } as unknown as Groq;
+  await generateSupportDraft("Any update?", [], "English", client);
+  assert.equal(model, env.GROQ_MODEL);
 });
 
 test("Groq continuity prompt asks for confirmation, excludes failed steps, and handles explicit resolution", async () => {
